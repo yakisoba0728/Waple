@@ -71,14 +71,59 @@ enum ScreenSaverLogic {
     }
 }
 
+/// 시스템 설정과 앱 백업은 서로 다른 CFPreferences 도메인이다.
+/// 두 쓰기의 순서와 재시도는 실제 사용자 설정을 바꾸지 않고도 검증할 수 있어야 한다.
+struct ScreenSaverSelection {
+    enum Field { case system, backup }
+    typealias Selection = [String: Any]
+    let read: (Field) throws -> Selection?
+    let write: (Field, Selection?) -> Bool
+
+    enum Failure: LocalizedError {
+        case read, backup, selection, cleanup, playback
+
+        var errorDescription: String? {
+            switch self {
+            case .read:
+                return NSLocalizedString("기존 화면보호기 설정을 읽을 수 없습니다.", comment: "화면보호기 읽기 실패")
+            case .backup:
+                return NSLocalizedString("기존 화면보호기를 백업할 수 없어 변경하지 않았습니다.", comment: "백업 실패")
+            case .selection:
+                return NSLocalizedString("시스템 화면보호기 선택을 저장하지 못했습니다. 다시 시도하세요.", comment: "시스템 설정 실패")
+            case .cleanup:
+                return NSLocalizedString("기존 화면보호기 백업을 정리하지 못했습니다.", comment: "백업 정리 실패")
+            case .playback:
+                return NSLocalizedString("화면보호기 재생 설정을 저장하지 못했습니다.", comment: "화면보호기 재생 설정 실패")
+            }
+        }
+    }
+
+    func enable(installedPath: String) throws {
+        let current = try read(.system)
+        if ScreenSaverLogic.shouldBackup(current: current) || ScreenSaverLogic.shouldDiscardBackup(current: current) {
+            guard write(.backup, current) else { throw Failure.backup }
+        }
+        guard write(.system, ScreenSaverLogic.moduleDict(installedPath: installedPath)) else {
+            throw Failure.selection
+        }
+    }
+
+    func disable() throws {
+        let backup = try read(.backup)
+        if ScreenSaverLogic.shouldRestoreBackup(current: try read(.system)) {
+            guard write(.system, backup) else { throw Failure.selection }
+        }
+        if backup != nil, !write(.backup, nil) { throw Failure.cleanup }
+    }
+}
+
 /// 설치/선택/해제 부수효과. 메뉴 토글과 AppDelegate.apply 훅에서 호출한다.
 enum ScreenSaverController {
     // 아래 넷은 **저장 프로퍼티가 아니라 계산 프로퍼티**다. `CFString` 은 Sendable 이 아니라
     // `static let` 으로 두면 "비-Sendable 타입의 전역 가변 상태" 경고가 붙는데(엄격 동시성),
     // 값이 전부 리터럴 브리지라 매번 새로 만들어도 되고 그러면 공유 상태 자체가 없어진다.
     // `nonisolated(unsafe)` 로 덮는 것보다 이쪽이 정직하다 — 실제로 공유할 이유가 없는 상수다.
-    // 호출부(CFPreferences* 18곳)는 한 글자도 바뀌지 않는다. 브리지 비용은 무시할 수준이고
-    // (호출 자체가 CFPreferences 디스크 I/O), 이 경로는 메뉴 토글 때만 돈다.
+    // 브리지 비용은 무시할 수준이다(호출 자체가 CFPreferences 디스크 I/O).
 
     /// saver 가 읽는 앱→saver 공유 도메인(~/Library/Preferences/kr.yaki.waple.saver.plist).
     private static var saverDomain: CFString { "kr.yaki.waple.saver" as CFString }
@@ -87,6 +132,37 @@ enum ScreenSaverController {
     private static var moduleDictKey: CFString { "moduleDict" as CFString }
     /// enable 이 덮어쓰기 전에 사용자의 원래 화면보호기 선택을 보관하는 키(앱 소유 도메인).
     private static var backupKey: CFString { "backupModuleDict" as CFString }
+
+    private static func location(_ field: ScreenSaverSelection.Field) -> (key: CFString, domain: CFString, host: CFString) {
+        switch field {
+        case .system: return (moduleDictKey, systemDomain, kCFPreferencesCurrentHost)
+        case .backup: return (backupKey, saverDomain, kCFPreferencesAnyHost)
+        }
+    }
+
+    private static var selection: ScreenSaverSelection {
+        ScreenSaverSelection(read: { field in
+            let key = location(field)
+            guard CFPreferencesSynchronize(key.domain, kCFPreferencesCurrentUser, key.host) else {
+                throw ScreenSaverSelection.Failure.read
+            }
+            guard let raw = CFPreferencesCopyValue(key.key, key.domain, kCFPreferencesCurrentUser, key.host) else {
+                return nil
+            }
+            guard let value = raw as? [String: Any] else { throw ScreenSaverSelection.Failure.read }
+            return value
+        }, write: { field, value in
+            let key = location(field)
+            let prior = CFPreferencesCopyValue(key.key, key.domain, kCFPreferencesCurrentUser, key.host)
+            CFPreferencesSetValue(key.key, value as CFDictionary?, key.domain, kCFPreferencesCurrentUser, key.host)
+            guard CFPreferencesSynchronize(key.domain, kCFPreferencesCurrentUser, key.host) else {
+                // SetValue는 동기화 전에 캐시를 바꾼다. 실패한 원복을 다음 토글이 성공으로 읽지 않게 한다.
+                CFPreferencesSetValue(key.key, prior, key.domain, kCFPreferencesCurrentUser, key.host)
+                return false
+            }
+            return true
+        })
+    }
 
     static var screenSaversDirectory: URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
@@ -102,7 +178,7 @@ enum ScreenSaverController {
     }
 
     /// 켜기: ① 번들 saver 를 ~/Library/Screen Savers 로 설치(덮어쓰기)
-    ///       ② moduleDict 로 시스템 선택 ③ 현재 배경이 동영상이면 경로 기록.
+    ///       ② 현재 배경이 동영상이면 경로 기록 ③ 백업 후 moduleDict 로 시스템 선택.
     static func enable(currentProjects: [WallpaperProject], preparedVideoURLs: [URL: URL] = [:]) throws {
         guard let bundled = Bundle.main.url(forResource: ScreenSaverLogic.saverName,
                                             withExtension: "saver") else {
@@ -116,27 +192,10 @@ enum ScreenSaverController {
         let dest = ScreenSaverLogic.installDestination(screenSaversDirectory: screenSaversDirectory)
         try installBundle(from: bundled, to: dest)
 
-        // 덮어쓰기 전에 사용자의 원래 선택을 백업(disable 이 원복). 이미 Waple 이면 원본 백업 보존.
-        let current = CFPreferencesCopyValue(moduleDictKey, systemDomain,
-                                             kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) as? [String: Any]
-        if ScreenSaverLogic.shouldBackup(current: current) {
-            CFPreferencesSetValue(backupKey, current as CFDictionary?, saverDomain,
-                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-            CFPreferencesSynchronize(saverDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        } else if ScreenSaverLogic.shouldDiscardBackup(current: current) {
-            // F489: 사용자가 Waple 활성 중 시스템 설정에서 직접 '없음'으로 해제한 뒤 재활성 —
-            // 최초 enable 때의 옛 백업은 스테일이므로 폐기한다(그대로 두면 disable 이 '없음'이
-            // 아니라 옛 saver 를 복원해 사용자의 최신 선택을 덮어썼다).
-            CFPreferencesSetValue(backupKey, nil, saverDomain,
-                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-            CFPreferencesSynchronize(saverDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        guard syncVideoPath(for: currentProjects, preparedVideoURLs: preparedVideoURLs) else {
+            throw ScreenSaverSelection.Failure.playback
         }
-
-        CFPreferencesSetValue(moduleDictKey,
-                              ScreenSaverLogic.moduleDict(installedPath: dest.path) as CFDictionary,
-                              systemDomain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        CFPreferencesSynchronize(systemDomain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        syncVideoPath(for: currentProjects, preparedVideoURLs: preparedVideoURLs)
+        try selection.enable(installedPath: dest.path)
     }
 
     static func installBundle(from bundled: URL, to destination: URL) throws {
@@ -158,32 +217,27 @@ enum ScreenSaverController {
     /// 설치 파일은 남긴다(재활성 대비, 무해). enable 이 사용자 원본을 backupKey 에 보관해 둔다.
     /// F489: enable→disable 사이 사용자가 시스템 설정에서 직접 다른 saver/'없음'으로 바꿨다면
     /// 현재 선택이 Waple 이 아니므로 옛 백업으로 덮어쓰지 않고 그대로 존중한다(백업만 폐기).
-    static func disable() {
-        let backup = CFPreferencesCopyValue(backupKey, saverDomain,
-                                            kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String: Any]
-        let current = CFPreferencesCopyValue(moduleDictKey, systemDomain,
-                                             kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) as? [String: Any]
-        if ScreenSaverLogic.shouldRestoreBackup(current: current) {
-            CFPreferencesSetValue(moduleDictKey, backup as CFDictionary?, systemDomain,
-                                  kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-            CFPreferencesSynchronize(systemDomain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        }
-        if backup != nil {  // 원복했든 사용자 직접 변경으로 무효화됐든 백업 소거(다음 사이클 오염 방지)
-            CFPreferencesSetValue(backupKey, nil, saverDomain,
-                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-            CFPreferencesSynchronize(saverDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        }
+    static func disable() throws {
+        try selection.disable()
+    }
+
+    /// Leave the most recent video available when the user revokes the separate snapshot option.
+    static func setSnapshot(_ url: URL?) -> Bool {
+        CFPreferencesSetValue("snapshotPath" as CFString, url?.path as CFString?, saverDomain,
+                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        return CFPreferencesSynchronize(saverDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
     }
 
     /// 현재 배경이 동영상이면 그 경로를 saver 도메인에 기록. 아니면 기존 값 유지
     /// (마지막 동영상을 계속 재생 — 검은 화면보다 낫다). AppDelegate.apply 성공 경로에서 호출.
-    static func syncVideoPath(for projects: [WallpaperProject], preparedVideoURLs: [URL: URL] = [:]) {
+    @discardableResult
+    static func syncVideoPath(for projects: [WallpaperProject], preparedVideoURLs: [URL: URL] = [:]) -> Bool {
         guard let configuration = ScreenSaverLogic.videoConfiguration(for: projects,
             preparedVideoURLs: preparedVideoURLs, fitMode: SceneRenderSettings.fitMode,
-            rate: VideoSettings.rate(id:)) else { return }
-        CFPreferencesSetMultiple(configuration as CFDictionary, nil, saverDomain,
+            rate: VideoSettings.rate(id:)) else { return true }
+        CFPreferencesSetMultiple(configuration as CFDictionary, ["snapshotPath"] as CFArray, saverDomain,
                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        CFPreferencesSynchronize(saverDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        return CFPreferencesSynchronize(saverDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
     }
 
     /// 시스템 설정의 잠금 화면 패널 열기(화면보호기 확인/시작 대기시간 조정용).

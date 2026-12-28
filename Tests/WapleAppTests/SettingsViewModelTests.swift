@@ -39,6 +39,57 @@ final class SettingsViewModelTests: XCTestCase {
         SceneRenderSettings.maxFPS = s.1
     }
 
+    func testPlaylistEditorFollowsSharedSelectionAndDropsPreviousNameDraft() {
+        let dir = tempDir()
+        let store = PlaylistStore(baseDirectory: dir)
+        store.renamePlaylist(id: "default", name: "A")
+        store.ids = ["a"]
+        let secondID = store.createPlaylist(name: "B")
+        store.ids = ["b", "c"]
+        store.shuffle = true
+        store.enabled = true
+        store.selectPlaylist(id: "default")
+        let editor = SettingsViewModel(playlist: store)
+        let other = SettingsViewModel(playlist: store)
+        editor.refresh()
+        editor.playlistName = "A draft"
+        other.selectPlaylist(secondID)
+        XCTAssertEqual(editor.playlistName, "B")
+        XCTAssertEqual(editor.playlistConfiguration.ids, ["b", "c"])
+        XCTAssertTrue(editor.playlistShuffle)
+        XCTAssertTrue(editor.playlistEnabled)
+        editor.renamePlaylist(id: editor.selectedPlaylistId)
+        XCTAssertEqual(PlaylistStore(baseDirectory: dir).configuration.name, "B")
+    }
+
+    func testStaleEditorActionsCannotModifyOrDeleteAnotherPlaylist() {
+        let dir = tempDir()
+        let store = PlaylistStore(baseDirectory: dir)
+        let editor = SettingsViewModel(playlist: store)
+        let shown = editor.selectedPlaylistId
+        let second = store.createPlaylist(name: "B")
+        editor.editPlaylistName("stale", id: shown)
+        editor.renamePlaylist(id: shown)
+        editor.updatePlaylist(id: shown) { $0.ids = ["stale"] }
+        editor.removePlaylist(id: shown)
+        XCTAssertEqual(editor.playlistName, "B")
+        let reloaded = PlaylistStore(baseDirectory: dir)
+        XCTAssertEqual(reloaded.savedPlaylists.count, 2)
+        XCTAssertEqual(reloaded.configuration, PlaylistConfiguration(id: second, name: "B"))
+        editor.removePlaylist(id: second)
+        XCTAssertEqual(PlaylistStore(baseDirectory: dir).savedPlaylists.map(\.id), [shown])
+    }
+
+    func testPlaylistMembershipRefreshKeepsSameListDraft() {
+        let store = PlaylistStore(baseDirectory: tempDir())
+        let editor = SettingsViewModel(playlist: store)
+        editor.playlistName = "Draft"
+        store.toggle("a")
+        store.currentByScreen = ["left": "a"]
+        XCTAssertEqual(editor.playlistName, "Draft")
+        XCTAssertEqual(editor.playlistConfiguration.ids, ["a"])
+    }
+
     // MARK: - 콜백 배선 (AppDelegate 주입 클로저)
 
     func testSetFit_updatesStoreAndFiresApply() {
@@ -276,6 +327,27 @@ final class SettingsViewModelTests: XCTestCase {
 
     /// 축 하나를 바꾸면 **저장·미러·재적용** 셋이 같이 일어난다. 재적용이 빠지면 사용자는
     /// 설정을 만진 뒤 최대 1초 동안 "안 먹었다" 를 본다(폴링이 그때 고친다).
+    func testSessionPolicyIsOptInAndWEPolicyResetDoesNotChangePermissions() {
+        withIsolatedPlaybackDefaults {
+            let vm = makeVM(dir: tempDir())
+            var applied = 0
+            vm.onPlaybackPolicyChanged = { applied += 1 }
+            vm.refresh()
+            XCTAssertFalse(vm.pauseWhenLocked)
+            XCTAssertFalse(vm.allowsPlaybackRequests)
+            vm.setAllowsPlaybackRequests(true)
+            vm.setPauseWhenLocked(true)
+            XCTAssertEqual(applied, 2)
+            vm.resetPlaybackPolicy()
+            let next = makeVM(dir: tempDir())
+            next.refresh()
+            XCTAssertTrue(next.allowsPlaybackRequests)
+            XCTAssertTrue(next.pauseWhenLocked)
+            next.setAllowsPlaybackRequests(false)
+            XCTAssertFalse(GlobalPlaybackSettings.allowsPlaybackRequests)
+        }
+    }
+
     func testSetPlaybackAction_persistsMirrorsAndFiresReapply() {
         withIsolatedPlaybackDefaults {
             let vm = makeVM(dir: tempDir())
@@ -342,4 +414,44 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(vm.playbackOptions(for: .displaySleep), [.run, .pause, .stop],
                        "sleep·battery·audio 는 모니터가 몇 대든 pauseall 이 없다")
     }
+
+    func testColorGradingCombinesMountedAndSharedLookupTablesAndPersistsOnlyBoundedChanges() throws {
+        let old = SceneRenderSettings.defaults
+        let domain = UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: domain))
+        SceneRenderSettings.defaults = settings
+        defer { SceneRenderSettings.defaults = old; settings.removePersistentDomain(forName: domain) }
+        let root = tempDir()
+        let directory = root.appendingPathComponent("materials/lut")
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("folder.tex"), withIntermediateDirectories: true)
+        for file in ["warm.tex", "cool.TEX", "notes.md", ".hidden.tex"] {
+            try Data([1]).write(to: directory.appendingPathComponent(file))
+        }
+        let vm = makeVM(dir: root)
+        vm.mountedLUTNames = { ["warm", "cloudy"] }
+        vm.refreshLUTs(roots: [root])
+        XCTAssertEqual(vm.availableLUTs, ["cloudy", "cool", "warm"])
+        var changes: [SceneColorGradingSettings] = []
+        vm.onColorGradingChanged = { changes.append($0) }
+        vm.updateColorGrading {
+            $0.enabled = true
+            $0.brightness = .nan
+            $0.contrast = 5
+            $0.saturation = -100
+            $0.hue = 0.7
+            $0.lutAmount = 10
+            $0.lutName = "cool.TEX"
+        }
+        let expected = SceneColorGradingSettings(enabled: true, brightness: 1, contrast: 2,
+                                                  saturation: 0, hue: 0.5, lutName: "cool", lutAmount: 1)
+        XCTAssertEqual(changes, [expected])
+        XCTAssertEqual(makeVM(dir: root).colorGrading, expected)
+        vm.updateColorGrading { $0 = expected }
+        XCTAssertEqual(changes.count, 1)
+        vm.updateColorGrading { $0.lutName = "../invalid" }
+        XCTAssertNil(vm.colorGrading.lutName)
+        vm.updateColorGrading { $0 = SceneColorGradingSettings() }
+        XCTAssertEqual(makeVM(dir: root).colorGrading, SceneColorGradingSettings())
+    }
+
 }

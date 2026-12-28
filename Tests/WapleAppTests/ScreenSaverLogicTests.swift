@@ -12,6 +12,65 @@ final class ScreenSaverLogicTests: XCTestCase {
                          dependency: nil, folderURL: URL(fileURLWithPath: "/tmp/wp"))
     }
 
+    private final class Preferences {
+        var system: [String: Any]? = ["moduleName": "Flurry", "path": "/Flurry.saver"]
+        var backup: [String: Any]?
+        var failing: ScreenSaverSelection.Field?
+        var selection: ScreenSaverSelection {
+            ScreenSaverSelection(read: { field in field == .system ? self.system : self.backup },
+                                 write: { field, value in
+                guard field != self.failing else { return false }
+                if field == .system { self.system = value } else { self.backup = value }
+                return true
+            })
+        }
+    }
+
+    func testFailedRestoreKeepsBackupUntilSuccessfulRetry() throws {
+        let preferences = Preferences()
+        try preferences.selection.enable(installedPath: "/Waple.saver")
+        preferences.failing = .system
+        XCTAssertThrowsError(try preferences.selection.disable())
+        XCTAssertEqual(preferences.backup?["path"] as? String, "/Flurry.saver")
+        XCTAssertEqual(preferences.system?["moduleName"] as? String, "Waple")
+        preferences.failing = nil
+        try preferences.selection.disable()
+        XCTAssertEqual(preferences.system?["path"] as? String, "/Flurry.saver")
+        XCTAssertNil(preferences.backup)
+    }
+
+    func testFailedBackupDoesNotChangeSelection() {
+        let preferences = Preferences()
+        preferences.failing = .backup
+        XCTAssertThrowsError(try preferences.selection.enable(installedPath: "/Waple.saver"))
+        XCTAssertEqual(preferences.system?["moduleName"] as? String, "Flurry")
+    }
+
+    func testReactivatePreservesOriginalBackupAndManualSelectionWins() throws {
+        let preferences = Preferences()
+        try preferences.selection.enable(installedPath: "/Waple.saver")
+        try preferences.selection.enable(installedPath: "/Updated.saver")
+        XCTAssertEqual(preferences.backup?["moduleName"] as? String, "Flurry")
+        preferences.system = ["moduleName": "Other"]
+        try preferences.selection.disable()
+        XCTAssertEqual(preferences.system?["moduleName"] as? String, "Other")
+        XCTAssertNil(preferences.backup)
+    }
+
+    func testNoSelectionClearsStaleBackupBeforeActivation() throws {
+        let preferences = Preferences()
+        preferences.backup = preferences.system
+        preferences.system = nil
+        preferences.failing = .backup
+        XCTAssertThrowsError(try preferences.selection.enable(installedPath: "/Waple.saver"))
+        XCTAssertNil(preferences.system)
+        preferences.failing = nil
+        try preferences.selection.enable(installedPath: "/Waple.saver")
+        try preferences.selection.disable()
+        XCTAssertNil(preferences.system)
+        XCTAssertNil(preferences.backup)
+    }
+
     // MARK: - moduleDict 조립(com.apple.screensaver 가 요구하는 형태)
 
     func testModuleDict_assembly() {

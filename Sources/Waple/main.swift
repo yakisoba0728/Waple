@@ -1,6 +1,74 @@
 import AppKit
+import WapleRender
+
+/// A packaging check must not boot the real tray, register a login item, open a wallpaper or touch
+/// the user's screen saver. Use a private library and require the AppKit event loop to respond.
+@MainActor
+private final class PackageSmoke: NSObject, NSApplicationDelegate {
+    private let token: String
+    private let language: String
+    private let runtime: AppDelegate
+    private var responded = false
+
+    private init(token: String, language: String, home: URL, defaults: UserDefaults) {
+        self.token = token
+        self.language = language
+        BaseAssetsSettings.defaults = defaults
+        SceneRenderSettings.defaults = defaults
+        GlobalPlaybackSettings.defaults = defaults
+        let services = DesktopPlaybackServices(defaults: defaults, screenViews: { [] },
+            makeRenderer: { _, _ in nil }, syncSaver: { _, _ in false }, isSaverSelected: { false },
+            setSaverSnapshot: { _ in false }, outputEnabled: { _ in false }, stillDisplays: { [] },
+            desktopPictures: { [] }, legacyLockScreenDirectory: { nil }, canConvertVideo: { false },
+            removeScriptStorage: { _ in })
+        runtime = AppDelegate(baseDirectory: home.appendingPathComponent("SmokeLibrary"), services: services)
+        super.init()
+    }
+
+    static func run(_ app: NSApplication) -> Never {
+        let env = ProcessInfo.processInfo.environment
+        guard let token = env["WAPLE_PACKAGE_SMOKE_TOKEN"], UUID(uuidString: token) != nil,
+              let language = env["WAPLE_PACKAGE_SMOKE_LANGUAGE"], ["ko", "en"].contains(language),
+              let path = env["HOME"], path == env["CFFIXED_USER_HOME"],
+              path == FileManager.default.currentDirectoryPath,
+              URL(fileURLWithPath: path).lastPathComponent.hasPrefix("waple-package-smoke-"),
+              let defaults = UserDefaults(suiteName: "kr.yaki.waple.smoke.\(token)")
+        else { exit(EXIT_FAILURE) }
+        let probe = PackageSmoke(token: token, language: language, home: URL(fileURLWithPath: path), defaults: defaults)
+        app.setActivationPolicy(.prohibited)
+        app.delegate = probe
+        withExtendedLifetime(probe) { app.run() }
+        exit(EXIT_FAILURE)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let resources = Bundle.main.resourceURL,
+              let bundled = BaseAssetsSettings.bundledAssetsDirectory,
+              bundled.standardizedFileURL == resources.appendingPathComponent("WEAssets", isDirectory: true).standardizedFileURL,
+              let shader = try? Data(contentsOf: bundled.appendingPathComponent("shaders/common.h")), !shader.isEmpty,
+              Bundle.main.url(forResource: "Waple", withExtension: "saver") != nil,
+              ["LICENSE", "NOTICE"].allSatisfy({ FileManager.default.isReadableFile(atPath: resources.appendingPathComponent($0).path) }),
+              NSLocalizedString("편집", comment: "메인 메뉴 — 편집") == (language == "en" ? "Edit" : "편집"),
+              runtime.libraryVM.entries.isEmpty, !runtime.desktopStillSync else {
+            NSLog("%@", "Package resource, localization or isolated library check failed")
+            exit(EXIT_FAILURE)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            self.responded = true
+            FileHandle.standardOutput.write(Data("WAPLE_READY \(self.token) \(self.language)\n".utf8))
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        runtime.applicationWillTerminate(notification)
+        guard responded else { return }
+        FileHandle.standardOutput.write(Data("WAPLE_TERMINATED \(token)\n".utf8))
+    }
+}
 
 let app = NSApplication.shared
+if CommandLine.arguments.contains("--waple-package-smoke") { PackageSmoke.run(app) }
 let delegate = AppDelegate()
 app.delegate = delegate
 // Dock 아이콘 없는 메뉴바(액세서리) 앱. 스모크 캡처(WAPLE_SMOKE*)만 regular.

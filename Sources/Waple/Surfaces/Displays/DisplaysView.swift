@@ -92,7 +92,7 @@ struct DisplaysView: View {
                 Picker("화면 재생목록", selection: Binding(
                     get: { viewModel.playlist.assignedPlaylistId(forScreen: key) ?? "" },
                     set: { id in
-                        viewModel.playlist.assignPlaylist(id.isEmpty ? nil : id, toScreen: key)
+                        guard viewModel.playlist.assignPlaylist(id.isEmpty ? nil : id, toScreen: key) else { return }
                         viewModel.objectWillChange.send()
                         viewModel.onPlaylistChanged?()
                     })) {
@@ -101,7 +101,7 @@ struct DisplaysView: View {
                 }
                 .padding(.horizontal, Space.panelInset)
                 .disabled(viewModel.assignedEntry(forScreen: key) != nil || GlobalPlaybackSettings.monitorLayout != .perMonitor)
-                Toggle("이 화면에서 동영상 소리 재생", isOn: Binding(
+                Toggle("이 화면에서 배경 소리 재생", isOn: Binding(
                     get: { VideoSettings.audioOutputEnabled(screenID: key) },
                     set: { enabled in
                         VideoSettings.setAudioOutputEnabled(enabled, screenID: key)
@@ -287,11 +287,11 @@ struct DisplaysView: View {
         .onTapGesture { assign(entry, supported: supported) }
         .onDrag { NSItemProvider(object: entry.id as NSString) }
         .help(supported ? entry.title
-              : String(format: NSLocalizedString("%@ — 지원 예정", comment: "미지원 항목 툴팁"), entry.title))
+              : String(format: NSLocalizedString("%@ — 미지원", comment: "미지원 항목 툴팁"), entry.title))
         // 툴팁은 포인터에게만 보인다. 미지원이라는 사실을 보조기술에도 같은 말로 전한다 —
         // 위 opacity 만으로는 전달되지 않는다(청사진 §4.2·§4.5).
         .tileAccessibility(label: Text(entry.title),
-                           value: supported ? nil : Text("지원 예정"),
+                           value: supported ? nil : Text("미지원"),
                            isSelected: assignedHere,
                            onActivate: { assign(entry, supported: supported) })
     }

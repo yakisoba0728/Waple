@@ -1,6 +1,22 @@
 import XCTest
 @testable import Waple
 
+/// 1회성 래치 — transport 의 진입/재개를 결정적으로 인터리브한다.
+actor WorkshopRequestLatch {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func signal() {
+        guard !signaled else { return }
+        signaled = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
+    }
+}
+
 /// 디스커버 행 조합 — 정렬 4종이 각자 올바른 query_type 으로 나가고, 행 실패가 서로 격리되는지.
 @MainActor
 final class DiscoverViewModelTests: XCTestCase {
@@ -139,4 +155,110 @@ final class DiscoverViewModelTests: XCTestCase {
             guard case .loaded = row.state else { return XCTFail("재진입 후 로드돼야 함: \(row.state)") }
         }
     }
+
+    func testOlderKeyResultsCannotReplaceNewRowsOrInvalidateTheirCache() async {
+        let key = KeyBox("OLD")
+        let entered = WorkshopRequestLatch(), proceed = WorkshopRequestLatch()
+        let recorder = URLRecorder()
+        let vm = DiscoverViewModel(client: WorkshopClient(transport: { url in
+            recorder.record(url)
+            if queryValue(url, "key") == "OLD" {
+                if queryValue(url, "query_type") == "3" {
+                    await entered.signal()
+                    await proceed.wait()
+                }
+                return (self.itemsJSON(count: 1), 200)
+            }
+            return (self.itemsJSON(count: 2), 200)
+        }), keyProvider: { key.value })
+        let old = Task { await vm.loadIfNeeded() }
+        await entered.wait()
+        key.value = "NEW"
+        await vm.loadIfNeeded()
+        await proceed.signal()
+        await old.value
+        for row in vm.rows {
+            guard case .loaded(let items) = row.state else { return XCTFail("Missing new row") }
+            XCTAssertEqual(items.count, 2)
+        }
+        let requests = recorder.urls.count
+        await vm.loadIfNeeded()
+        XCTAssertEqual(recorder.urls.count, requests)
+    }
+
+    func testLateFailureFromRetryDoesNotReplaceMoreRecentSuccess() async {
+        let block = FailSwitch()
+        let entered = WorkshopRequestLatch(), proceed = WorkshopRequestLatch()
+        let vm = DiscoverViewModel(client: WorkshopClient(transport: { url in
+            if queryValue(url, "query_type") == "1" && block.failing {
+                await entered.signal()
+                await proceed.wait()
+                throw URLError(.timedOut)
+            }
+            return (self.itemsJSON(count: 2), 200)
+        }), keyProvider: { "KEY" })
+        block.failing = false
+        await vm.loadIfNeeded()
+        block.failing = true
+        let old = Task { await vm.reload(.latest) }
+        await entered.wait()
+        block.failing = false
+        await vm.reload(.latest)
+        await proceed.signal()
+        await old.value
+        guard case .loaded(let items) = vm.rows[1].state else { return XCTFail("Old failure replaced newer data") }
+        XCTAssertEqual(items.count, 2)
+    }
+
+    func testClearedKeyDiscardsRowsAndInFlightRetryEvenIfTransportIgnoresCancellation() async {
+        let key = KeyBox("OLD"), block = FailSwitch()
+        let entered = WorkshopRequestLatch(), proceed = WorkshopRequestLatch()
+        let vm = DiscoverViewModel(client: WorkshopClient(transport: { _ in
+            if block.failing {
+                await entered.signal()
+                await proceed.wait()
+            }
+            return (self.itemsJSON(count: 1), 200)
+        }), keyProvider: { key.value })
+        block.failing = false
+        await vm.loadIfNeeded()
+        block.failing = true
+        let retry = Task { await vm.reload(.votes) }
+        await entered.wait()
+        key.value = nil
+        await vm.loadIfNeeded()
+        await proceed.signal()
+        await retry.value
+        XCTAssertTrue(vm.rows.allSatisfy { $0.state == .loading })
+        key.value = "OLD"
+        block.failing = false
+        await vm.loadIfNeeded()
+        XCTAssertTrue(vm.rows.allSatisfy { $0.state != .loading })
+    }
+
+    func testCancelledRetryRestoresPriorFailureAndCanBeRetried() async {
+        let block = FailSwitch()
+        let entered = WorkshopRequestLatch(), proceed = WorkshopRequestLatch()
+        let vm = DiscoverViewModel(client: WorkshopClient(transport: { url in
+            if queryValue(url, "query_type") == "1" {
+                if block.failing { throw URLError(.notConnectedToInternet) }
+                await entered.signal()
+                await proceed.wait()
+            }
+            return (self.itemsJSON(count: 1), 200)
+        }), keyProvider: { "KEY" })
+        await vm.loadIfNeeded()
+        let original = vm.rows[1].state
+        guard case .failed = original else { return XCTFail("Expected failure") }
+        block.failing = false
+        let retry = Task { await vm.reload(.latest) }
+        await entered.wait()
+        retry.cancel()
+        await proceed.signal()
+        await retry.value
+        XCTAssertEqual(vm.rows[1].state, original)
+        await vm.reload(.latest)
+        guard case .loaded = vm.rows[1].state else { return XCTFail("Retry failed") }
+    }
+
 }

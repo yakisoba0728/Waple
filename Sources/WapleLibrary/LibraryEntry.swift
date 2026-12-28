@@ -1,6 +1,6 @@
 import Foundation
 
-public struct LibraryEntry: Codable, Equatable {
+public struct LibraryEntry: Codable, Equatable, Sendable {
     public let id: String
     public let title: String
     public let typeRaw: String

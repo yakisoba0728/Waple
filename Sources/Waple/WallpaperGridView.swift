@@ -135,7 +135,7 @@ struct WallpaperGridView: View {
         ContentUnavailableView {
             Label("라이브러리가 비어 있습니다", systemImage: "photo.stack")
         } description: {
-            Text("Wallpaper Engine 폴더·zip·동영상을 드래그하거나 가져오세요")
+            Text("Wallpaper Engine 폴더·ZIP·동영상·이미지를 드래그하거나 가져오세요")
         } actions: {
             Button("배경화면 가져오기…") { importFolder() }
                 .buttonStyle(.borderedProminent)
@@ -164,7 +164,7 @@ struct WallpaperGridView: View {
 
     private func tile(for entry: LibraryEntry) -> some View {
         let supported = viewModel.isSupported(entry)
-        let applied = viewModel.selectedId == entry.id
+        let applied = viewModel.playbackSlots == nil ? viewModel.selectedId == entry.id : viewModel.playbackContainsEntry(entry.id)
         return tileSurface(entry, supported: supported, applied: applied)
             .focused($keyboardFocusedId, equals: entry.id)
             .modifier(tileActions(entry, supported: supported))
@@ -261,7 +261,7 @@ struct WallpaperGridView: View {
     /// 그래서 값(`tileStatus`)이 아니라 이름 쪽에 붙인다. 값에 넣으면 상태가 바뀔 때마다
     /// 유형까지 다시 읽힌다(아래 `tileStatus` 주석의 같은 판단).
     ///
-    /// 미지원 배경도 유형을 그대로 말한다 — "지원 예정" 은 이미 값이 말하므로 여기서
+    /// 미지원 배경도 유형을 그대로 말한다 — "미지원" 은 이미 값이 말하므로 여기서
     /// 되풀이하면 한 항목에서 두 번 들린다.
     private func accessibilityName(_ entry: LibraryEntry) -> Text {
         Text(verbatim: String(format: NSLocalizedString("%@, 유형 %@", comment: "그리드 타일 접근성 이름 — 제목, 유형"),
@@ -276,7 +276,7 @@ struct WallpaperGridView: View {
     private func tileStatus(applied: Bool, supported: Bool, preview: EntryPreviewState) -> Text? {
         if preview == .missingFolder { return Text("폴더 유실") }
         if applied { return Text("적용 중") }
-        if !supported { return Text("지원 예정") }
+        if !supported { return Text("미지원") }
         return nil
     }
 
@@ -289,11 +289,13 @@ struct WallpaperGridView: View {
     private func typeBadge(for entry: LibraryEntry, supported: Bool) -> some View {
         TypeBadge(symbol: typeSymbol(entry.typeRaw),
                   label: supported ? Text(verbatim: NowPlayingSubtitle.typeLabel(entry.typeRaw))
-                                   : Text("지원 예정"))
+                                   : Text("미지원"))
     }
 
     private func typeSymbol(_ raw: String) -> String {
-        switch WallpaperType.from(raw) {
+        let type = WallpaperType.from(raw)
+        if type.isImage { return "photo" }
+        switch type {
         case .scene: return "sparkles"
         case .video: return "play.rectangle.fill"
         case .web: return "globe"
@@ -347,12 +349,12 @@ struct WallpaperGridView: View {
     private func tileActions(_ entry: LibraryEntry, supported: Bool) -> TileContextActions {
         TileContextActions(
             supported: supported,
-            isWeb: WallpaperType.from(entry.typeRaw) == .web,
+            isWeb: viewModel.playbackType(for: entry) == .web,
             playlistLabel: viewModel.isInPlaylist(entry) ? Text("재생목록에서 제거") : Text("재생목록에 추가"),
             favoriteLabel: viewModel.isFavorite(entry) ? Text("즐겨찾기 해제") : Text("즐겨찾기"),
             select: { showProperties(entry) },
             apply: { _ = viewModel.apply(entry) },
-            applyAndOpenInteraction: { _ = viewModel.apply(entry); viewModel.onOpenInteraction?() },
+            applyAndOpenInteraction: { viewModel.openInteraction(for: entry, applying: true) },
             togglePlaylist: { viewModel.togglePlaylist(entry) },
             toggleFavorite: { viewModel.toggleFavorite(entry) },
             reveal: { revealInFinder(entry) },
@@ -371,8 +373,8 @@ struct WallpaperGridView: View {
         // Motion.reveal 로 승격돼 있어 감각은 바뀌지 않는다.
         Button("선택(속성 보기)") { showProperties(entry) }
         if supported { Button("적용") { _ = viewModel.apply(entry) } }
-        if WallpaperType.from(entry.typeRaw) == .web {
-            Button("적용 + 조작 창 열기") { _ = viewModel.apply(entry); viewModel.onOpenInteraction?() }
+        if viewModel.playbackType(for: entry) == .web {
+            Button("적용 + 조작 창 열기") { viewModel.openInteraction(for: entry, applying: true) }
         }
         if supported {
             // 삼항으로 String 을 고르면 여는 괄호 뒤가 따옴표가 아니라 두 문구 다 커버리지
@@ -520,10 +522,10 @@ enum ImportPanel {
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowedContentTypes = [.folder, .zip, .movie]
-            + VideoImport.extensions.sorted().compactMap { UTType(filenameExtension: $0) }
+            + VideoImport.extensions.union(ImageFormats.supportedExtensions).sorted().compactMap { UTType(filenameExtension: $0) }
         panel.allowsMultipleSelection = false
         // AppKit 경로는 자동 해석이 없다 — 감싸지 않으면 영어 시스템에서도 한국어로 뜬다.
-        panel.message = NSLocalizedString("Wallpaper Engine 폴더·상위 폴더·.zip·동영상을 선택하세요.",
+        panel.message = NSLocalizedString("Wallpaper Engine 폴더, 상위 폴더, ZIP, 동영상 또는 이미지를 선택하세요.",
                                           comment: "가져오기 패널 안내")
         guard panel.runModal() == .OK, let url = panel.url else { return false }
         viewModel.routeImport(url)

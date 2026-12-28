@@ -1,30 +1,27 @@
 import Foundation
 import WapleCore
 
-/// `@unchecked Sendable` 근거 — 이 클래스가 지키는 두 규율을 타입에 적어 둔 것이다.
-///
-/// 1) **가변 상태(`entries`/`selectedId`/library.json 쓰기)는 메인 스레드 전용이다.** 임포트
-///    경로(`LibraryViewModel.importParent/importZip/importVideoFile`)가 무거운 I/O 를 백그라운드
-///    큐에서 돌리면서도 스토어 등록만은 반드시 `DispatchQueue.main.async` 홉 안에서 하는 것이
-///    그 규율이고, 각 함수의 주석("스토어 변경 메인 한정 규약 유지")이 근거다.
-/// 2) **백그라운드에서 불리는 두 메서드는 인스턴스 상태를 아예 건드리지 않는다** —
-///    `scanImportableFolders`(FileManager 순회)와 `extractZipToTemp`(ditto 해제)는 `self` 의
-///    저장 프로퍼티를 읽지도 쓰지도 않는다. 즉 큐를 넘어가는 것은 참조뿐이고 그 참조로 하는 일이
-///    순수하다.
-///
-/// 컴파일러는 (1)도 (2)도 볼 수 없다. 규율이 깨지는 순간(백그라운드에서 `entries` 를 만지는 코드가
-/// 새로 생기면) 이 표기는 거짓이 되므로, 새 메서드를 백그라운드에서 부르기 전에 위 둘을 확인할 것.
+/// 가변 상태와 파일 교체는 lock으로 직렬화한다. 폴더 순회·파싱·북마크 생성·병합·인코딩과
+/// 임시 파일 쓰기는 잠금 밖에서 한다. 준비 중 다른 편집이 끝났다면 새 인덱스에 다시 병합한다.
 public final class LibraryStore: @unchecked Sendable {
     private let baseDirectory: URL
     public var storageDirectory: URL { baseDirectory }
     private let indexURL: URL
-    public private(set) var entries: [LibraryEntry] = []
-    public private(set) var selectedId: String?
+    private let lock = NSLock()
+    private var current = Index(entries: [], selectedId: nil)
+    private var revision = 0
+    public var entries: [LibraryEntry] { lock.withLock { current.entries } }
+    public var selectedId: String? { lock.withLock { current.selectedId } }
+    var saveCount: Int { lock.withLock { revision } }
 
-    /// 감사 V06 회귀 테스트 계측: save() 호출 횟수(일괄 임포트의 인덱스 재작성 횟수 검증용).
-    private(set) var saveCount = 0
+    private let stageIndex: @Sendable (Data, URL) throws -> Void
 
-    public init(baseDirectory: URL) {
+    public convenience init(baseDirectory: URL) {
+        self.init(baseDirectory: baseDirectory, stageIndex: { try $0.write(to: $1, options: .withoutOverwriting) })
+    }
+
+    init(baseDirectory: URL, stageIndex: @escaping @Sendable (Data, URL) throws -> Void) {
+        self.stageIndex = stageIndex
         self.baseDirectory = baseDirectory
         self.indexURL = baseDirectory.appendingPathComponent("library.json")
         do {
@@ -41,24 +38,22 @@ public final class LibraryStore: @unchecked Sendable {
         return appSupport.appendingPathComponent("Waple", isDirectory: true)
     }
 
-    private struct Index: Codable {
+    private struct Index: Codable, Equatable {
         var entries: [LibraryEntry]
         var selectedId: String?
     }
 
-    /// load() 가 손상된 인덱스를 발견하면 true. 다음 save() 는 덮어쓰기 전에 원본을 백업해
+    /// load() 가 손상된 인덱스를 발견하면 true. 다음 저장은 덮어쓰기 전에 원본을 백업해
     /// 복구 가능한 파일을 무음으로 파괴하는 것을 막는다.
     private var indexCorrupt = false
-    /// load() 에서 읽기 자체가 실패(권한·잠금 등 일시적) → 원본이 멀쩡할 수 있어 save() 를 건너뛴다.
+    /// load() 에서 읽기 자체가 실패(권한·잠금 등 일시적) → 원본이 멀쩡할 수 있어 저장을 건너뛴다.
     private var indexLoadFailed = false
 
     private func load() {
         guard let data = readStoreFile(indexURL, what: "library index at \(indexURL.path)",
                                        note: "starting empty", loadFailed: &indexLoadFailed) else { return }
         do {
-            let idx = try JSONDecoder().decode(Index.self, from: data)
-            entries = idx.entries
-            selectedId = idx.selectedId
+            current = try JSONDecoder().decode(Index.self, from: data)
         } catch {
             NSLog("%@", "[Waple] library index corrupt at \(indexURL.path): \(error) — preserving file, starting empty")
             indexCorrupt = true
@@ -70,95 +65,138 @@ public final class LibraryStore: @unchecked Sendable {
         case indexWriteFailed(Error)
     }
 
-    private func writeIndex(entries: [LibraryEntry], selectedId: String?) throws {
-        saveCount += 1
-        guard !indexLoadFailed else {
-            throw PersistenceError.indexUnavailable
-        }
-        guard backupCorruptStoreFile(indexURL, &indexCorrupt) else {
-            throw PersistenceError.indexUnavailable
-        }
-        let idx = Index(entries: entries, selectedId: selectedId)
-        do {
-            let data = try JSONEncoder().encode(idx)
-            try data.write(to: indexURL, options: [.atomic])
-        } catch {
-            throw PersistenceError.indexWriteFailed(error)
+    /// update는 한 번 이상 실행될 수 있다. 파일 이동·삭제와 같은 부작용은 호출 전에 별도로 준비한다.
+    private func edit<Result>(_ update: (inout Index) -> Result) throws -> Result {
+        guard !indexLoadFailed else { throw PersistenceError.indexUnavailable }
+        while true {
+            let (snapshot, version) = lock.withLock { (current, revision) }
+            var next = snapshot
+            let result = update(&next)
+            if next == snapshot {
+                // A no-op still observes a version. A concurrent removal can make an otherwise
+                // identical reimport stale while project bookmarks are being resolved.
+                if lock.withLock({ revision == version }) { return result }
+                continue
+            }
+
+            let temp = baseDirectory.appendingPathComponent(".library-\(UUID().uuidString).tmp")
+            var published = false
+            defer { if !published { try? FileManager.default.removeItem(at: temp) } }
+            do { try stageIndex(JSONEncoder().encode(next), temp) }
+            catch { throw PersistenceError.indexWriteFailed(error) }
+
+            published = try lock.withLock {
+                guard revision == version else { return false }
+                guard backupCorruptStoreFile(indexURL, &indexCorrupt) else { throw PersistenceError.indexUnavailable }
+                // 같은 디렉터리의 파일을 원자적으로 교체한다. 실패하면 이전 파일과 메모리 모두 유지한다.
+                guard rename(temp.path, indexURL.path) == 0 else {
+                    throw PersistenceError.indexWriteFailed(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+                }
+                current = next
+                revision &+= 1
+                return true
+            }
+            if published { return result }
         }
     }
 
-    private func save() {
-        do {
-            try writeIndex(entries: entries, selectedId: selectedId)
-        } catch {
-            NSLog("%@", "[Waple] failed to save library index at \(indexURL.path): \(error)")
+    private struct Prepared {
+        let project: WallpaperProject
+        let source: URL
+        let bookmark: Data
+        let workshopItemID: String?
+        let rating: Double?
+
+        init(_ folder: URL, workshopItemID: String? = nil, rating: Double? = nil) throws {
+            project = try ProjectJSONParser.parse(folderURL: folder)
+            source = folder.resolvingSymlinksInPath().standardizedFileURL
+            bookmark = try folder.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            self.workshopItemID = workshopItemID
+            self.rating = rating.flatMap { (0...1).contains($0) ? $0 : nil }
         }
     }
 
     @discardableResult
     public func importFolder(_ folderURL: URL, workshopItemID: String? = nil,
                              rating: Double? = nil) throws -> LibraryEntry {
-        var next = entries
-        let entry = try register(folderURL, in: &next, workshopItemID: workshopItemID, rating: rating)
-        try writeIndex(entries: next, selectedId: selectedId)
-        entries = next
-        return entry
-    }
-
-    /// Prepare an index entry without publishing the batch until its single write succeeds.
-    private func register(_ folderURL: URL, in entries: inout [LibraryEntry],
-                          workshopItemID: String? = nil, rating: Double? = nil,
-                          reuseExisting: Bool = true) throws -> LibraryEntry {
-        let project = try ProjectJSONParser.parse(folderURL: folderURL)
-        let bookmark = try folderURL.bookmarkData(
-            options: [], includingResourceValuesForKeys: nil, relativeTo: nil
-        )
-        // F194: id 충돌 시, 기존 엔트리가 이 폴더와 다른 실경로(=서로 다른 배경이 우연히 같은 id로
-        // 귀결 — 예: workshopid 없는 두 배경이 같은 폴더명)를 가리키면 무통지 대체(엔트리 실종 +
-        // 북마크 앨리어싱) 대신 접미로 유일화해 둘 다 보존한다. 같은 실경로(재가져오기/갱신)면
-        // 종전대로 덮어쓴다(테스트: testReimportUpdatesEntryAndMovesToEnd).
-        let source = folderURL.resolvingSymlinksInPath().standardizedFileURL
-        let sameSource = entries.first { existing in
-            reuseExisting && (existing.id == project.id || isUniquifiedVariant(existing.id, base: project.id))
-                && resolveFolderURL(for: existing, refreshing: false)?.resolvingSymlinksInPath().standardizedFileURL == source
+        let initial = entries
+        let candidate = try Prepared(folderURL, workshopItemID: workshopItemID, rating: rating)
+        guard let entry = try merge([candidate], keepingRemovalsSince: initial).first else {
+            throw CocoaError(.userCancelled)
         }
-        let id = sameSource?.id ?? uniqueEntryId(basedOn: project.id, entries: entries)
-        let entry = LibraryEntry(
-            id: id,
-            title: project.title,
-            typeRaw: project.type.storageString,
-            fileName: project.fileName,
-            previewName: project.previewName,
-            bookmark: bookmark,
-            tags: project.tags,
-            contentRating: project.contentRating,
-            rating: rating.flatMap { (0...1).contains($0) ? $0 : nil } ?? sameSource?.rating,
-            workshopItemID: workshopItemID ?? sameSource?.workshopItemID ?? Self.steamWorkshopItemID(for: source),
-            installationID: sameSource != nil ? sameSource?.installationID : UUID()
-        )
-        entries.removeAll { $0.id == entry.id }
-        entries.append(entry)
         return entry
     }
 
-    /// id 가 base 의 유일화 변형("base-2", "base-3" …)인지(F581 — 재임포트 동일 소스 탐색).
-    private func isUniquifiedVariant(_ id: String, base: String) -> Bool {
-        guard id.hasPrefix("\(base)-") else { return false }
-        return Int(id.dropFirst(base.count + 1)) != nil
-    }
+    /// 같은 실제 폴더를 다시 가져오면 설치 ID·평점·원격 ID를 보존하고 맨 뒤로 옮긴다.
+    /// 이름이 같은 별도 폴더는 숫자 접미사로 구분한다. 일반 배치는 각 배경당 한 번만 순회한다.
+    private func merge(_ candidates: [Prepared], reuseExisting: Bool = true,
+                       keepingRemovalsSince initial: [LibraryEntry] = []) throws -> [LibraryEntry] {
+        guard !candidates.isEmpty else { return [] }
+        return try edit { index in
+            var rows: [LibraryEntry?] = index.entries
+            var positions: [String: [Int]] = [:]
+            var used = Set<String>()
+            var nextSuffix: [String: Int] = [:]
+            func record(_ id: String, at offset: Int) {
+                used.insert(id)
+                guard reuseExisting else { return }
+                positions[id, default: []].append(offset)
+                if let separator = id.lastIndex(of: "-"), Int(id[id.index(after: separator)...]) != nil {
+                    positions[String(id[..<separator]), default: []].append(offset)
+                }
+            }
+            for (offset, existing) in index.entries.enumerated() { record(existing.id, at: offset) }
 
-    /// 이미 쓰이는 id 와 충돌할 때 접미(-2, -3, …)로 유일화한다.
-    private func uniqueEntryId(basedOn base: String, entries: [LibraryEntry]) -> String {
-        let existingIds = Set(entries.map(\.id))
-        guard existingIds.contains(base) else { return base }
-        var n = 2
-        while existingIds.contains("\(base)-\(n)") { n += 1 }
-        return "\(base)-\(n)"
+            // If a user unregisters a source after the import was requested, an optimistic retry
+            // must not reinstall it under the newly freed ID. A later, explicit import is allowed.
+            var removedSources = Set<URL>()
+            if !initial.isEmpty && initial != index.entries {
+                let retained = Set(index.entries.map(\.userStateID))
+                for old in initial where !retained.contains(old.userStateID) {
+                    if let folder = resolveFolderURL(for: old, refreshing: false) {
+                        removedSources.insert(folder.resolvingSymlinksInPath().standardizedFileURL)
+                    }
+                }
+            }
+            let imported = candidates.compactMap { item -> LibraryEntry? in
+                guard !removedSources.contains(item.source) else { return nil }
+                let project = item.project
+                let base = project.id
+                let matching = positions[base]?.first { offset in
+                    guard let prior = rows[offset] else { return false }
+                    return resolveFolderURL(for: prior, refreshing: false)?
+                        .resolvingSymlinksInPath().standardizedFileURL == item.source
+                }
+                let existing = matching.flatMap { rows[$0] }
+                var id = existing?.id ?? base
+                if let matching { rows[matching] = nil }
+                else if used.contains(base) {
+                    var suffix = nextSuffix[base] ?? 2
+                    while used.contains("\(base)-\(suffix)") { suffix += 1 }
+                    id = "\(base)-\(suffix)"
+                    nextSuffix[base] = suffix + 1
+                }
+                let entry = LibraryEntry(
+                    id: id, title: project.title, typeRaw: project.type.storageString,
+                    fileName: project.fileName, previewName: project.previewName,
+                    bookmark: item.bookmark, tags: project.tags, contentRating: project.contentRating,
+                    rating: item.rating ?? existing?.rating,
+                    workshopItemID: item.workshopItemID ?? existing?.workshopItemID ?? Self.steamWorkshopItemID(for: item.source),
+                    installationID: existing != nil ? existing?.installationID : UUID()
+                )
+                record(id, at: rows.count)
+                rows.append(entry)
+                return entry
+            }
+            index.entries = rows.compactMap { $0 }
+            return imported
+        }
     }
 
     @discardableResult
     public func importParent(_ parentURL: URL) -> [LibraryEntry] {
-        importFolders(scanImportableFolders(in: parentURL))
+        let initial = entries
+        return importFolders(scanImportableFolders(in: parentURL), keepingRemovalsSince: initial)
     }
 
     /// importParent 의 1단계 — 가져올 배경 폴더 후보 나열(순수 I/O, entries/index 무접촉).
@@ -182,29 +220,27 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    /// scanImportableFolders 결과를 순서대로 가져온다(스토어 변경 — 메인 스레드 규약).
-    /// F582: 일괄 임포트는 폴더마다 저장하지 않고 마지막에 한 번만 save() 한다(호출마다 전체
+    /// scanImportableFolders 결과를 순서대로 가져온다.
+    /// F582: 일괄 임포트는 폴더마다 저장하지 않고 마지막에 한 번만 저장한다(호출마다 전체
     /// 인덱스 재작성이 누적되는 O(n²) 방지).
     @discardableResult
     public func importFolders(_ folderURLs: [URL]) -> [LibraryEntry] {
-        do { return try importFoldersPersisting(folderURLs) }
+        importFolders(folderURLs, keepingRemovalsSince: entries)
+    }
+
+    private func importFolders(_ folderURLs: [URL], keepingRemovalsSince initial: [LibraryEntry]) -> [LibraryEntry] {
+        do { return try importFoldersPersisting(folderURLs, keepingRemovalsSince: initial) }
         catch {
             NSLog("%@", "[Waple] failed to commit imported folders: \(error)")
             return []
         }
     }
 
-    public func importFoldersPersisting(_ folderURLs: [URL]) throws -> [LibraryEntry] {
-        var next = entries
-        var imported: [LibraryEntry] = []
-        for url in folderURLs {
-            if let entry = try? register(url, in: &next) { imported.append(entry) }
-        }
-        if !imported.isEmpty {
-            try writeIndex(entries: next, selectedId: selectedId)
-            entries = next
-        }
-        return imported
+    /// For queued requests, supply the library snapshot taken before dispatch and folder enumeration.
+    public func importFoldersPersisting(_ folderURLs: [URL],
+                                        keepingRemovalsSince initial: [LibraryEntry]? = nil) throws -> [LibraryEntry] {
+        let prior = initial ?? entries
+        return try merge(folderURLs.compactMap { try? Prepared($0) }, keepingRemovalsSince: prior)
     }
 
     /// zip 을 임시 디렉터리에 풀어, 담긴 모든 배경을 가져온다(작업 4).
@@ -234,7 +270,6 @@ public final class LibraryStore: @unchecked Sendable {
     }
 
     /// extractZipToTemp 가 해제해 둔 임시 디렉터리의 배경들을 관리 위치로 옮겨 가져온다.
-    /// 스토어 변경(importFolder → entries/save)을 포함하므로 스토어 규약대로 메인 스레드에서 호출.
     /// temp 는 성공/실패 무관하게 항상 정리된다.
     @discardableResult
     public func importExtractedZip(_ temp: URL) -> [LibraryEntry] {
@@ -262,8 +297,8 @@ public final class LibraryStore: @unchecked Sendable {
         let roots = ZipImporter.findProjectRoots(in: temp, fileManager: fm)
         guard !roots.isEmpty else { return ([], 0) }
         try fm.createDirectory(at: importedDir, withIntermediateDirectories: true)
-        var next = entries
-        var imported: [LibraryEntry] = []
+        let entries = self.entries
+        var candidates: [Prepared] = []
         var movedFolders: [URL] = []
         var reservedNames = Set(entries.map(\.id))
         for entry in entries {
@@ -285,8 +320,7 @@ public final class LibraryStore: @unchecked Sendable {
                 continue
             }
             do {
-                let entry = try register(dest, in: &next, reuseExisting: false)
-                imported.append(entry)
+                candidates.append(try Prepared(dest))
                 movedFolders.append(dest)
                 reservedNames.insert(name)
             } catch {
@@ -294,15 +328,11 @@ public final class LibraryStore: @unchecked Sendable {
                 try? fm.removeItem(at: dest)
             }
         }
-        if !imported.isEmpty {
-            do { try writeIndex(entries: next, selectedId: selectedId) }
-            catch {
-                for folder in movedFolders { try? fm.removeItem(at: folder) }
-                throw error
-            }
-            entries = next
+        do { return (try merge(candidates, reuseExisting: false), roots.count) }
+        catch {
+            for folder in movedFolders { try? fm.removeItem(at: folder) }
+            throw error
         }
-        return (imported, roots.count)
     }
 
     private func uniqueManagedName(_ base: String, reservedNames: Set<String>, in importedDir: URL, fm: FileManager) -> String {
@@ -315,24 +345,30 @@ public final class LibraryStore: @unchecked Sendable {
         return "\(base)-\(n)"
     }
 
-    public func select(_ id: String) {
-        selectedId = id
-        save()
+    /// 이미 전환된 화면과 다음 실행에 복원할 선택을 구분한다.
+    @discardableResult
+    public func select(_ id: String) -> Bool {
+        do { try edit { $0.selectedId = id } }
+        catch {
+            NSLog("%@", "[Waple] failed to save selected wallpaper: \(error)")
+            return false
+        }
+        return true
     }
 
     /// 엔트리 제거(파일은 건드리지 않음 — 인덱스 등록 해제). 선택 중이었으면 선택 해제.
     /// 스토어 간 orphan 정리는 호출자(LibraryViewModel.remove)가 오케스트레이션한다.
     @discardableResult
     public func remove(id: String) -> Bool {
-        let next = entries.filter { $0.id != id }
-        let selection = selectedId == id ? nil : selectedId
-        do { try writeIndex(entries: next, selectedId: selection) }
-        catch {
+        do {
+            try edit { index in
+                index.entries.removeAll { $0.id == id }
+                if index.selectedId == id { index.selectedId = nil }
+            }
+        } catch {
             NSLog("%@", "[Waple] failed to remove library entry: \(error)")
             return false
         }
-        entries = next
-        selectedId = selection
         return true
     }
 
@@ -363,27 +399,33 @@ public final class LibraryStore: @unchecked Sendable {
             let entryId = entry.id
             let original = entry.bookmark
             DispatchQueue.main.async { [weak self] in
-                guard let self,
-                      let idx = self.entries.firstIndex(where: { $0.id == entryId }),
-                      self.entries[idx].bookmark == original, original != fresh else { return }
-                self.entries[idx].bookmark = fresh
-                self.save()
+                guard let self, original != fresh else { return }
+                do {
+                    try self.edit { index in
+                        guard let idx = index.entries.firstIndex(where: { $0.id == entryId }),
+                              index.entries[idx].bookmark == original else { return }
+                        index.entries[idx].bookmark = fresh
+                    }
+                } catch { NSLog("%@", "[Waple] failed to refresh bookmark for \(entryId): \(error)") }
             }
         }
         return resolved
     }
 
     /// 워크샵 평점 저장(0…1). 미존재 id 는 no-op.
-    public func setRating(_ rating: Double, id: String) {
-        guard (0...1).contains(rating), let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        var next = entries
-        next[i].rating = rating
-        do { try writeIndex(entries: next, selectedId: selectedId) }
-        catch {
+    @discardableResult
+    public func setRating(_ rating: Double, id: String) -> Bool {
+        guard (0...1).contains(rating) else { return false }
+        do {
+            return try edit { index in
+                guard let i = index.entries.firstIndex(where: { $0.id == id }) else { return false }
+                index.entries[i].rating = rating
+                return true
+            }
+        } catch {
             NSLog("%@", "[Waple] failed to save workshop rating: \(error)")
-            return
+            return false
         }
-        entries = next
     }
 
     private static func steamWorkshopItemID(for folder: URL) -> String? {
@@ -411,8 +453,12 @@ public final class LibraryStore: @unchecked Sendable {
     ///
     /// 비용: 미해석 엔트리 수만큼 북마크 해석이 매 실행 1회 더 돈다(디스크 읽기는 없다).
     /// 종전의 "매 실행 재시도 I/O 를 막는다" 는 목적은 **파스 I/O** 쪽에서 그대로 유지된다.
-    func backfillMetadataIfNeeded() {
-        var changed = false
+    private func backfillMetadataIfNeeded() {
+        do { try edit { backfillMetadata(in: &$0.entries) } }
+        catch { NSLog("%@", "[Waple] failed to update library metadata: \(error)") }
+    }
+
+    private func backfillMetadata(in entries: inout [LibraryEntry]) {
         for i in entries.indices where entries[i].tags == nil || entries[i].workshopItemID == nil {
             guard let folder = resolveFolderURL(for: entries[i], refreshing: entries[i].tags == nil) else {
                 continue   // 일시적일 수 있다 — nil 로 남겨 다음 실행에 재시도
@@ -422,10 +468,8 @@ public final class LibraryStore: @unchecked Sendable {
                let manifest = WallpaperPathSecurity.containedFileURL("project.json", root: folder),
                (try? manifest.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                 entries[i].workshopItemID = id
-                changed = true
             }
             guard entries[i].tags == nil else { continue }
-            changed = true
             guard let project = try? ProjectJSONParser.parse(folderURL: folder) else {
                 entries[i].tags = []   // 볼륨은 붙어 있는데 project.json 이 없거나 깨졌다(안정적)
                 continue
@@ -433,6 +477,5 @@ public final class LibraryStore: @unchecked Sendable {
             entries[i].tags = project.tags
             entries[i].contentRating = project.contentRating
         }
-        if changed { save() }
     }
 }

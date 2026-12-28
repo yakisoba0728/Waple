@@ -26,58 +26,49 @@ public final class FolderStore {
         name.trimmingCharacters(in: .whitespaces)
     }
 
-    public func createFolder(_ name: String) {
+    @discardableResult
+    public func createFolder(_ name: String) -> Bool {
         let n = normalizedFolderName(name)
-        guard !n.isEmpty, !folders.contains(where: { $0.name == n }) else { return }
-        folders.append(Folder(name: n, ids: []))
-        save()
+        guard !n.isEmpty, !folders.contains(where: { $0.name == n }) else { return true }
+        return commit(folders + [Folder(name: n, ids: [])])
     }
 
     /// 항목을 폴더로 이동(nil=루트로). 미존재 폴더명은 생성. 기존 소속은 해제.
-    public func move(_ id: String, to folderName: String?) {
-        for i in folders.indices { folders[i].ids.removeAll { $0 == id } }
+    @discardableResult
+    public func move(_ id: String, to folderName: String?) -> Bool {
+        var next = folders
+        for i in next.indices { next[i].ids.removeAll { $0 == id } }
         if let raw = folderName {
             let name = normalizedFolderName(raw)
             // F585: createFolder 와 대칭 — 트림 후 빈 이름이면 폴더를 만들지 않는다(루트 이동과 동일 취급).
             if !name.isEmpty {
-                if !folders.contains(where: { $0.name == name }) {
-                    folders.append(Folder(name: name, ids: []))
-                }
-                if let i = folders.firstIndex(where: { $0.name == name }) {
-                    folders[i].ids.append(id)
+                if let i = next.firstIndex(where: { $0.name == name }) {
+                    next[i].ids.append(id)
+                } else {
+                    next.append(Folder(name: name, ids: [id]))
                 }
             }
         }
-        save()
+        return commit(next)
     }
 
     public func folderName(of id: String) -> String? {
         folders.first { $0.ids.contains(id) }?.name
     }
 
-    public func removeEntry(_ id: String) {
-        let before = folders
-        for i in folders.indices { folders[i].ids.removeAll { $0 == id } }
-        if folders != before { save() }
-    }
+    @discardableResult
+    public func removeEntry(_ id: String) -> Bool { move(id, to: nil) }
 
     /// 폴더 삭제 — 담긴 항목은 루트로 돌아간다(항목 삭제 아님).
-    public func removeFolder(_ name: String) {
-        let before = folders.count
-        folders.removeAll { $0.name == name }
-        if folders.count != before { save() }
+    @discardableResult
+    public func removeFolder(_ name: String) -> Bool {
+        commit(folders.filter { $0.name != name })
     }
 
-    private func save() {
-        guard !loadFailed else {
-            NSLog("%@", "[Waple] folders.json save skipped — earlier read failed transiently, avoiding clobber")
-            return
-        }
-        guard backupCorruptStoreFile(fileURL, &corrupt) else {
-            NSLog("%@", "[Waple] folders save skipped — corrupt original backup failed, avoiding clobber")
-            return
-        }
-        do { try JSONEncoder().encode(folders).write(to: fileURL, options: .atomic) }
-        catch { NSLog("%@", "[Waple] folders save failed: \(error)") }
+    private func commit(_ next: [Folder]) -> Bool {
+        guard next != folders else { return true }
+        guard saveStoreFile(next, at: fileURL, loadFailed: loadFailed, corrupt: &corrupt) else { return false }
+        folders = next
+        return true
     }
 }

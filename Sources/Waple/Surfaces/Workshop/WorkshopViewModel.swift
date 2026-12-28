@@ -34,6 +34,7 @@ final class WorkshopViewModel: ObservableObject {
     /// 캡션 한 줄이 맞는 표현이다(그래서 캡션 자체는 남는다).
     @Published private(set) var searchFailed = false
     @Published private(set) var hasAPIKey: Bool
+    @Published private(set) var apiKeyRevision: UInt64 = 0
     @Published var apiKeyInput = ""
     @Published var usernameInput: String
     @Published private(set) var downloads: [String: DownloadUIState] = [:]
@@ -116,6 +117,7 @@ final class WorkshopViewModel: ObservableObject {
     // MARK: - API 키
 
     func saveAPIKey() {
+        let previous = keyProvider()
         // F491: 저장 실패(SaveFailure)를 버리고 구키 존재(keyProvider)만으로 성공 판정하던 함정 —
         // ACL 거부 시 구키를 계속 쓰는데 사용자는 새 키가 저장된 줄 알았다. 실패는 메시지로 표면화하고
         // 입력을 유지해 재시도할 수 있게 한다.
@@ -124,7 +126,9 @@ final class WorkshopViewModel: ObservableObject {
             statusMessage = failure.message
             return
         }
-        hasAPIKey = keyProvider() != nil
+        let saved = keyProvider()
+        if previous != saved { invalidateSearch(hasKey: saved != nil) }
+        else { hasAPIKey = saved != nil }
         if hasAPIKey {
             apiKeyInput = ""
             statusMessage = nil
@@ -141,8 +145,14 @@ final class WorkshopViewModel: ObservableObject {
             statusMessage = failure.message
             return
         }
+        invalidateSearch(hasKey: false)
+    }
+
+    private func invalidateSearch(hasKey: Bool) {
         searchEpoch &+= 1
-        hasAPIKey = false
+        hasAPIKey = hasKey
+        apiKeyRevision &+= 1
+        page = 1
         results = []
         committedQuery = nil
         canLoadMore = false
@@ -163,7 +173,7 @@ final class WorkshopViewModel: ObservableObject {
     }
 
     func search() async {
-        guard let key = keyProvider() else { hasAPIKey = false; return }
+        guard let key = keyProvider() else { invalidateSearch(hasKey: false); return }
         searchEpoch &+= 1
         let epoch = searchEpoch
         let query = (text: searchText, sort: sort)
@@ -177,7 +187,7 @@ final class WorkshopViewModel: ObservableObject {
         do {
             let fetched = try await client.search(apiKey: key, page: 1, numPerPage: pageSize,
                                                   searchText: query.text, sort: query.sort)
-            guard epoch == searchEpoch, !Task.isCancelled else { return }
+            guard epoch == searchEpoch, !Task.isCancelled, key == keyProvider() else { return }
             page = 1
             committedQuery = query
             var known = Set<String>()
@@ -191,7 +201,7 @@ final class WorkshopViewModel: ObservableObject {
         } catch {
             // 탭 이탈 등으로 .task 가 취소된 경우 — 실패가 아니므로 결과/메시지를 건드리지 않는다.
             if isCancellation(error) { return }
-            guard epoch == searchEpoch else { return }
+            guard epoch == searchEpoch, !Task.isCancelled, key == keyProvider() else { return }
             results = []
             committedQuery = nil
             canLoadMore = false
@@ -214,7 +224,7 @@ final class WorkshopViewModel: ObservableObject {
         do {
             let batch = try await client.search(apiKey: key, page: nextPage, numPerPage: pageSize,
                                                 searchText: query.text, sort: query.sort)
-            guard epoch == searchEpoch, !Task.isCancelled else { return }
+            guard epoch == searchEpoch, !Task.isCancelled, key == keyProvider() else { return }
             page = nextPage
             var known = Set(results.map(\.id))
             results.append(contentsOf: batch.filter { known.insert($0.id).inserted })
@@ -223,7 +233,7 @@ final class WorkshopViewModel: ObservableObject {
             pagingFailure = nil
         } catch {
             if isCancellation(error) { return }   // 취소는 실패가 아니다 — page/results/메시지 미변경
-            guard epoch == searchEpoch else { return }
+            guard epoch == searchEpoch, !Task.isCancelled, key == keyProvider() else { return }
             pagingFailure = (error as? LocalizedError)?.errorDescription
                 ?? String(format: NSLocalizedString("더 불러오기 실패: %@", comment: "다음 페이지 로드 오류"),
                           error.localizedDescription)
@@ -345,10 +355,11 @@ final class WorkshopViewModel: ObservableObject {
             // [2026-08-25] **이 분기는 사유를 아예 안 남기고 있었다.** 다운로드는 성공했는데
             // 라이브러리 임포트가 실패한 경우인데, 타일은 "다운로드 실패" 만 말하고 화면 어디에도
             // 왜인지가 없었다(위 세 분기와 달리 `statusMessage` 도 안 세웠다). 문구를 새로 만든다.
-            let reason = error is LibraryStore.PersistenceError ? LibraryViewModel.importStorageFailure : String(
+            let reason = (error as? LibraryViewModel.WorkshopInstallError)?.errorDescription
+                ?? (error is LibraryStore.PersistenceError ? LibraryViewModel.importStorageFailure : String(
                 format: NSLocalizedString("‘%@’ 은(는) 받았지만 라이브러리에 넣지 못했습니다. project.json 또는 재생 파일을 읽을 수 없습니다.",
                                           comment: "다운로드는 성공, 임포트 실패"),
-                item.title)
+                item.title))
             statusMessage = reason
             downloads[item.id] = DownloadUIState(phase: .failed, entryId: nil, failureReason: reason)
             return

@@ -77,66 +77,57 @@ enum PresetResolver {
         dependencyFolder: (String) -> URL?,
         parse: (URL) -> WallpaperProject?
     ) -> WallpaperProject? {
-        let project = project.with(id: libraryEntryId ?? project.id)
-        guard project.type == .preset else { return project }
-        guard let dependency = project.dependency, !dependency.isEmpty else { return nil }
-        guard let safeDependency = WallpaperPathSecurity.normalizedPathComponent(dependency) else { return nil }
+        // Prefer installed dependencies, then the sibling folder of the referring preset.
+        // Canonical paths break cycles including aliases. Limit failed branches as well as depth.
+        var visited = Set([originalFolder.resolvingSymlinksInPath().standardizedFileURL.path])
+        var remaining = 64
+        func resolveLayer(_ outer: WallpaperProject, folder: URL, depth: Int) -> WallpaperProject? {
+            guard outer.type == .preset else { return outer }
+            guard depth < 16,
+                  let dependency = WallpaperPathSecurity.normalizedPathComponent(outer.dependency) else { return nil }
+            var candidates: [URL] = []
+            if let library = dependencyFolder(dependency) { candidates.append(library) }
+            let parent = folder.deletingLastPathComponent()
+            if WallpaperPathSecurity.containedFileURL(dependency, root: parent) != nil {
+                candidates.append(parent.appendingPathComponent(dependency, isDirectory: true))
+            }
 
-        var candidates: [URL] = []
-        if let fromLibrary = dependencyFolder(safeDependency) { candidates.append(fromLibrary) }
-        candidates.append(originalFolder.deletingLastPathComponent().appendingPathComponent(safeDependency, isDirectory: true))
-
-        var seen = Set<String>()
-        for folder in candidates {
-            let key = folder.standardizedFileURL.path
-            guard seen.insert(key).inserted, let target = parse(folder), target.type != .preset else { continue }
-            // [2026-08-26] 종전엔 `WallpaperProject(...)` 로 **필드를 다시 나열**해 재구성했고,
-            // 그 나열이 뒤쪽 두 필드를 통째로 흘렸다 — `supportsAudioProcessing`(false 로) ·
-            // `playbackProperties`([:] 로). 생성자에서 둘 다 기본값을 갖고 있어 **빼먹어도
-            // 컴파일이 통과**했기 때문이고, 그래서 프리셋 경유 마운트마다 100% 재현되는데도
-            // 아무 증상이 없었다(읽는 코드가 아직 없다). 선행 감사는 둘 중 하나만 잡았다.
-            //
-            // 재나열을 없앤다. `with(...)` 는 `var copy = self` 로 시작하므로 **여기서 이름을
-            // 대지 않은 필드는 앞으로 늘어날 것까지 그대로 실린다** — 흘릴 것이 없다.
-            // 근거·기각한 대안은 `WallpaperProject.with(...)` 주석에.
-            //
-            // 기준은 `project`(프리셋)다. 이 함수가 돌려주는 것은 "해석된 그 프리셋" 이고,
-            // 라이브러리 엔트리로서의 정체성(id·title·tags·presetOverrides)이 프리셋 쪽이다.
-            // 내용 쪽 필드만 target 으로 다시 가리킨다.
-            // ⚠️ `??` 를 `with(...)` 인자 자리에 **직접 쓰면 안 된다.** 옵셔널 필드의 파라미터가
-            //    이중 옵셔널이라 좌변 `String?` 이 `.some(…)` 으로 승격돼 **항상 non-nil** 이 되고,
-            //    우변(target 폴백)이 통째로 죽는다. 이 자리에서 실제로 그렇게 썼다가 실측으로
-            //    잡았다 — `warning: left side of nil coalescing operator '??' has non-optional
-            //    type 'String?', so the right side is never used`(AppLogic.swift:91–93).
-            //    경고일 뿐이라 빌드는 서고, "프리셋이 비면 target 값" 규약만 조용히 사라진다.
-            //    타입을 명시한 지역 상수로 **먼저 접은 뒤** 넘긴다.
-            let previewName: String? = project.previewName ?? target.previewName
-            let contentRating: String? = project.contentRating ?? target.contentRating
-            let workshopId: String? = project.workshopId ?? target.workshopId
-            return project.with(
-                type: target.type,
-                fileName: target.fileName,
-                previewName: previewName,
-                contentRating: contentRating,
-                workshopId: workshopId,
-                dependency: safeDependency,
-                folderURL: target.folderURL,
-                presetFolderURL: project.folderURL,
-                // 아래 둘은 위 `??` 관례(프리셋이 있으면 프리셋, 없으면 target)를 타입이
-                // 허락하는 만큼 그대로 옮긴 것이다.
-                //  · Bool 은 "선언 안 함" 과 "false 로 선언함" 을 구분할 수 없으므로 OR 로 접는다 —
-                //    어느 쪽도 잃지 않는 유일한 접기다. 실무상 프리셋 project.json 에는 `general`
-                //    블록이 없어 거의 언제나 target 값이 그대로 남는다.
-                //  · 딕셔너리는 키 단위로 같은 관례가 성립한다(프리셋이 선언한 축이 이긴다).
-                // **프리셋과 target 이 같은 축을 서로 다르게 선언했을 때 WE 가 어느 쪽을 쓰는지는
-                // 아직 측정하지 못했다** — 여기 우선순위는 이 파일의 기존 `??` 관례를 따른 것이지
-                // 실물 근거가 아니다. `[미해결]`
-                supportsAudioProcessing: project.supportsAudioProcessing || target.supportsAudioProcessing,
-                playbackProperties: target.playbackProperties
-                    .merging(project.playbackProperties) { _, presetValue in presetValue }
-            )
+            for candidate in candidates {
+                guard remaining > 0 else { return nil }
+                let path = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+                guard visited.insert(path).inserted else { continue }
+                remaining -= 1
+                guard let layer = parse(candidate),
+                      let target = resolveLayer(layer, folder: candidate, depth: depth + 1) else { continue }
+                let nested = layer.type == .preset
+                var overrides = nested ? target.presetOverrides : [:]
+                var roots = nested ? target.presetResourceRoots : [:]
+                for (key, value) in outer.presetOverrides {
+                    overrides[key] = value
+                    roots[key] = outer.presetResourceRoots[key] ?? outer.folderURL
+                }
+                let previewName = outer.previewName ?? target.previewName
+                let contentRating = outer.contentRating ?? target.contentRating
+                let workshopId = outer.workshopId ?? target.workshopId
+                return outer.with(
+                    type: target.type,
+                    fileName: target.fileName,
+                    previewName: previewName,
+                    contentRating: contentRating,
+                    workshopId: workshopId,
+                    dependency: dependency,
+                    folderURL: target.folderURL,
+                    presetOverrides: overrides,
+                    presetFolderURL: outer.folderURL,
+                    presetResourceRoots: roots,
+                    supportsAudioProcessing: outer.supportsAudioProcessing || target.supportsAudioProcessing,
+                    playbackProperties: target.playbackProperties
+                        .merging(outer.playbackProperties) { _, preset in preset }
+                )
+            }
+            return nil
         }
-        return nil
+        return resolveLayer(project.with(id: libraryEntryId ?? project.id), folder: originalFolder, depth: 0)
     }
 }
 
@@ -177,7 +168,10 @@ struct RendererCaptureBatch<Image> {
     mutating func record(screenKey: String, image: Image?) -> [String: Image]? {
         guard pending.remove(screenKey) != nil else { return nil }
         images[screenKey] = image
-        return pending.isEmpty ? images : nil
+        guard pending.isEmpty else { return nil }
+        // Timeout callbacks may outlive the batch. Hand ownership of the raster buffers to the caller.
+        defer { images.removeAll() }
+        return images
     }
 }
 
@@ -723,7 +717,7 @@ enum SettingsPresentation {
     static func ffmpegStatus(available: Bool, path: String?) -> String {
         available
             ? String(format: NSLocalizedString("사용 가능 — %@", comment: "ffmpeg 경로"), path ?? "")
-            : NSLocalizedString("미설치 — mkv/webm 동영상 변환에 필요합니다 (brew install ffmpeg)",
+            : NSLocalizedString("미설치 — MKV·AVI·WebM 변환에 사용합니다 (brew install ffmpeg)",
                                 comment: "ffmpeg 미설치")
     }
 }
@@ -757,7 +751,7 @@ enum Onboarding {
 
 
 /// 시작된 캡처도 선택·화면 변경 뒤에는 완료 결과를 적용하지 않는다.
-struct StillCaptureGeneration {
+struct StillCaptureGeneration: Equatable, Sendable {
     private var generation: UInt64 = 0
     @discardableResult mutating func advance() -> UInt64 {
         generation &+= 1

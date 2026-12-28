@@ -19,22 +19,6 @@ final class WorkshopPagingTests: XCTestCase {
         }
     }
 
-    /// 1회성 래치 — transport 의 진입/재개를 결정적으로 인터리브한다.
-    private actor Latch {
-        private var signaled = false
-        private var waiters: [CheckedContinuation<Void, Never>] = []
-        func wait() async {
-            if signaled { return }
-            await withCheckedContinuation { waiters.append($0) }
-        }
-        func signal() {
-            guard !signaled else { return }
-            signaled = true
-            waiters.forEach { $0.resume() }
-            waiters.removeAll()
-        }
-    }
-
     /// [2026-08-25] `nonisolated` — `@Sendable` transport 클로저 안에서 불린다.
 
     /// 인자만 보고 `Data` 를 만드는 순수 함수라 격리가 필요 없다(DiscoverViewModelTests 와 동형).
@@ -161,8 +145,8 @@ final class WorkshopPagingTests: XCTestCase {
 
     /// 정렬 급변경 경합: 낡은 검색 응답이 늦게 도착해도 최신 검색 결과를 덮어쓰지 않아야 한다(요청 에폭).
     func testStaleSearchIsDiscardedWhenNewerSearchWins() async {
-        let entered = Latch()   // 낡은 검색이 transport 에 진입(epoch=1 확정)했음을 알린다
-        let proceed = Latch()   // 최신 검색이 적용된 뒤 낡은 검색을 재개시킨다
+        let entered = WorkshopRequestLatch()   // 낡은 검색이 transport 에 진입(epoch=1 확정)했음을 알린다
+        let proceed = WorkshopRequestLatch()   // 최신 검색이 적용된 뒤 낡은 검색을 재개시킨다
         let vm = makeVM { url in
             // 정렬로 두 응답 구분: subscriptions(query_type 9)=낡은 검색, latest(1)=최신 검색
             if queryValue(url, "query_type") == "9" {
@@ -185,8 +169,8 @@ final class WorkshopPagingTests: XCTestCase {
     }
 
     func testClearingKeyDiscardsPendingSearchAndLoadsReplacementKey() async {
-        let entered = Latch()
-        let proceed = Latch()
+        let entered = WorkshopRequestLatch()
+        let proceed = WorkshopRequestLatch()
         let recorder = URLRecorder()
         var key: String? = "K1"
         let vm = WorkshopViewModel(client: WorkshopClient(transport: { url in
@@ -219,10 +203,10 @@ final class WorkshopPagingTests: XCTestCase {
     }
 
     func testClearedKeyOldPageCompletionDoesNotClearReplacementPageLoading() async {
-        let oldEntered = Latch()
-        let oldProceed = Latch()
-        let newEntered = Latch()
-        let newProceed = Latch()
+        let oldEntered = WorkshopRequestLatch()
+        let oldProceed = WorkshopRequestLatch()
+        let newEntered = WorkshopRequestLatch()
+        let newProceed = WorkshopRequestLatch()
         var key: String? = "K1"
         let vm = WorkshopViewModel(client: WorkshopClient(transport: { url in
             let firstKey = queryValue(url, "key") == "K1"
@@ -260,8 +244,8 @@ final class WorkshopPagingTests: XCTestCase {
     }
 
     func testNewSearchInvalidatesPendingPageWithoutLeavingLoadingFlagStuck() async {
-        let entered = Latch()
-        let proceed = Latch()
+        let entered = WorkshopRequestLatch()
+        let proceed = WorkshopRequestLatch()
         let vm = makeVM { url in
             let oldSort = queryValue(url, "query_type") == "9"
             if queryValue(url, "page") == "2" {
@@ -390,4 +374,32 @@ final class WorkshopPagingTests: XCTestCase {
         XCTAssertFalse(vm.searchFailed, "0건은 실패가 아니라 빈 상태다")
         XCTAssertTrue(vm.results.isEmpty)
     }
+
+    func testDirectKeyReplacementInvalidatesOldPageAndRearmsInitialSearch() async {
+        var key: String? = "K1"
+        let entered = WorkshopRequestLatch(), proceed = WorkshopRequestLatch()
+        let vm = WorkshopViewModel(client: WorkshopClient(transport: { url in
+            if queryValue(url, "page") == "2" {
+                await entered.signal()
+                await proceed.wait()
+                throw URLError(.timedOut)
+            }
+            return (self.itemsJSON(ids: queryValue(url, "key") == "K1" ? 1...30 : 100...120), 200)
+        }), library: makeLibrary(), keyProvider: { key }, keySaver: { key = $0; return nil })
+        await vm.searchIfNeeded()
+        let oldPage = Task { await vm.loadMore() }
+        await entered.wait()
+        vm.apiKeyInput = "K2"
+        vm.saveAPIKey()
+        XCTAssertTrue(vm.hasAPIKey)
+        XCTAssertFalse(vm.isLoadingMore)
+        XCTAssertTrue(vm.results.isEmpty)
+        await vm.searchIfNeeded()
+        await proceed.signal()
+        await oldPage.value
+        XCTAssertEqual(vm.results.map(\.id), (100...120).map(String.init))
+        XCTAssertNil(vm.statusMessage)
+        XCTAssertFalse(vm.canLoadMore)
+    }
+
 }

@@ -13,8 +13,8 @@ struct DiscoverView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ColorRole.well)
-        .task(id: workshopVM.hasAPIKey) {
-            if workshopVM.hasAPIKey { await vm.loadIfNeeded() }
+        .task(id: workshopVM.apiKeyRevision) {
+            await vm.loadIfNeeded()
         }
     }
 

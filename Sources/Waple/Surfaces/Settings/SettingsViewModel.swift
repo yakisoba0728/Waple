@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import WapleCore
 import WapleLibrary
@@ -19,6 +20,10 @@ import WapleRender
 /// 컴파일되지 않는다.
 final class SettingsViewModel: ObservableObject {
     @Published var fitMode: FitMode = SceneRenderSettings.fitMode
+    @Published private(set) var colorGrading = SceneRenderSettings.colorGrading
+    @Published private(set) var availableLUTs: [String] = []
+    var mountedLUTNames: () -> [String] = { [] }
+    var onColorGradingChanged: ((SceneColorGradingSettings) -> Void)?
     @Published var maxFPS: SceneFPSCap = SceneRenderSettings.maxFPS
     @Published var occlusionRaw: Double = -1
     @Published var playlistEnabled = false
@@ -33,6 +38,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var notificationsEnabled = false
     @Published var loginEnabled = LoginItemController.isEnabled
     @Published var stillSync = false
+    @Published private(set) var saverSnapshots = false
     @Published var saverSelected = ScreenSaverController.isSelected
     @Published var baseAssetsPath = ""
     /// WE 전역 재생정책(stage 3④). 저장은 `GlobalPlaybackSettings`(UserDefaults) 이고 여기는 미러다.
@@ -40,6 +46,8 @@ final class SettingsViewModel: ObservableObject {
     /// **stage 2 는 이 키들을 쓰는 화면을 만들지 않았다** — 사용자가 정책을 바꿀 방법이 아예
     /// 없었고, 그래서 WE 기본값(최대화·전체화면 = 일시정지, 절전 = 정지)이 **끌 수 없는**
     /// 동작이었다. 이 화면이 그것을 끄거나 세게 만들 수 있게 한다.
+    @Published var pauseWhenLocked = false
+    @Published var allowsPlaybackRequests = false
     @Published var playbackPolicy: PlaybackPolicy = .weDefault
     @Published private(set) var wallpaperPolicyEntry: (id: String, title: String)?
     @Published var audioInputVolume = AudioInputSettings.volumeSetting
@@ -61,6 +69,9 @@ final class SettingsViewModel: ObservableObject {
     }
 
     private let playlist: PlaylistStore
+    private var playlistObservation: AnyCancellable?
+    private let library: LibraryViewModel?
+    private var libraryObservation: AnyCancellable?
 
     // AppDelegate 주입 클로저(측정자/side-effect). 기본값은 no-op — 프리뷰/테스트 안전.
     var onApplySelection: (() -> Void)?
@@ -78,6 +89,8 @@ final class SettingsViewModel: ObservableObject {
     var systemNoticesEnabled: () -> Bool = { false }
     var onSetSystemNotices: (@MainActor (Bool, @escaping SystemNoticeDelivery.AuthorizationCompletion) -> Void)?
     var occlusionState: () -> (enabled: Bool, threshold: Double) = { (false, 0) }
+    var saverSnapshotEnabled: () -> Bool = { false }
+    var onSetSaverSnapshot: ((Bool) -> Void)?
     var stillSyncEnabled: () -> Bool = { false }
     /// 화면이 둘 이상인가 — 축별 선택지에서 `pauseall` 을 보일지 결정한다(WE UI 빌더 `k(e,t,a)`
     /// 의 첫 인자 `e = runtime.multimonitor`). 기본 false 는 프리뷰/테스트 안전값이다.
@@ -85,21 +98,27 @@ final class SettingsViewModel: ObservableObject {
     var wallpaperPolicyTarget: () -> (id: String, title: String)? = { nil }
     var onRetryAudioCapture: () -> Void = { SystemAudioSpectrumProvider.retrySharedCapture() }
 
-    init(playlist: PlaylistStore) {
+    init(playlist: PlaylistStore, library: LibraryViewModel? = nil) {
         self.playlist = playlist
+        self.library = library
+        libraryObservation = library?.$entries.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }
+        refreshPlaylist()
+        playlistObservation = NotificationCenter.default.publisher(for: PlaylistStore.playlistsDidChange)
+            .sink { [weak self] notification in
+                guard let self, notification.object as? PlaylistStore === self.playlist else { return }
+                self.refreshPlaylist(preserveDraft: true)
+            }
     }
 
     /// 창을 열 때마다 실제 스토어에서 다시 읽는다(트레이/적용 경로가 그 사이 바꿨을 수 있음).
     func refresh() {
         fitMode = SceneRenderSettings.fitMode
+        colorGrading = Self.normalizedGrading(SceneRenderSettings.colorGrading)
+        refreshLUTs()
         maxFPS = SceneRenderSettings.maxFPS
         let occ = occlusionState()
         occlusionRaw = SettingsPresentation.currentOcclusionRaw(enabled: occ.enabled, threshold: occ.threshold)
-        playlistEnabled = playlist.enabled
-        playlistInterval = playlist.intervalMinutes
-        playlistShuffle = playlist.shuffle
-        playlistConfiguration = playlist.configuration
-        playlistName = playlistConfiguration.name
+        refreshPlaylist()
         browseTransition = GlobalPlaybackSettings.browseTransition
         browseTransitionTime = GlobalPlaybackSettings.browseTransitionTime
         monitorLayout = GlobalPlaybackSettings.monitorLayout
@@ -107,9 +126,12 @@ final class SettingsViewModel: ObservableObject {
         notificationsEnabled = systemNoticesEnabled()
         loginEnabled = LoginItemController.isEnabled
         stillSync = stillSyncEnabled()
+        saverSnapshots = saverSnapshotEnabled()
         saverSelected = ScreenSaverController.isSelected
         baseAssetsPath = BaseAssetsSettings.baseAssetsDirectory?.path ?? Self.autoDetectedLabel
         playbackPolicy = GlobalPlaybackSettings.current
+        pauseWhenLocked = GlobalPlaybackSettings.pauseWhenLocked
+        allowsPlaybackRequests = GlobalPlaybackSettings.allowsPlaybackRequests
         refreshWallpaperPolicy()
         audioInputVolume = AudioInputSettings.volumeSetting
         audioInputThreshold = AudioInputSettings.thresholdSetting
@@ -123,6 +145,18 @@ final class SettingsViewModel: ObservableObject {
     func setPlaybackAction(_ action: PlaybackAction, for trigger: PlaybackTrigger) {
         GlobalPlaybackSettings.set(action, for: trigger)
         playbackPolicy[trigger] = action
+        onPlaybackPolicyChanged?()
+    }
+
+    func setPauseWhenLocked(_ enabled: Bool) {
+        GlobalPlaybackSettings.pauseWhenLocked = enabled
+        pauseWhenLocked = enabled
+        onPlaybackPolicyChanged?()
+    }
+
+    func setAllowsPlaybackRequests(_ enabled: Bool) {
+        GlobalPlaybackSettings.allowsPlaybackRequests = enabled
+        allowsPlaybackRequests = enabled
         onPlaybackPolicyChanged?()
     }
 
@@ -187,79 +221,139 @@ final class SettingsViewModel: ObservableObject {
         onApplySelection?()
     }
 
+    private static func normalizedGrading(_ value: SceneColorGradingSettings) -> SceneColorGradingSettings {
+        var result = value
+        func bounded(_ input: Float, range: ClosedRange<Float>, fallback: Float) -> Float {
+            input.isFinite ? max(range.lowerBound, min(range.upperBound, input)) : fallback
+        }
+        result.brightness = bounded(value.brightness, range: 0...2, fallback: 1)
+        result.contrast = bounded(value.contrast, range: 0...2, fallback: 1)
+        result.saturation = bounded(value.saturation, range: 0...2, fallback: 1)
+        result.hue = bounded(value.hue, range: -0.5...0.5, fallback: 0)
+        result.lutAmount = bounded(value.lutAmount, range: 0...1, fallback: 1)
+        result.lutName = WallpaperPathSecurity.normalizedPathComponent(value.lutName)
+        if let name = result.lutName, name.lowercased().hasSuffix(".tex") {
+            result.lutName = WallpaperPathSecurity.normalizedPathComponent(String(name.dropLast(4)))
+        }
+        return result
+    }
+
+    func refreshLUTs(roots: [URL] = BaseAssetsSettings.searchRoots) {
+        var names = Set(mountedLUTNames())
+        for root in roots {
+            guard let directory = WallpaperPathSecurity.containedFileURL("materials/lut", root: root),
+                  let entries = try? FileManager.default.contentsOfDirectory(at: directory,
+                      includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles) else { continue }
+            for file in entries where file.pathExtension.lowercased() == "tex" {
+                guard let stem = WallpaperPathSecurity.normalizedPathComponent(file.deletingPathExtension().lastPathComponent),
+                      (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                names.insert(stem)
+            }
+        }
+        availableLUTs = names.sorted()
+    }
+
+    func updateColorGrading(_ edit: (inout SceneColorGradingSettings) -> Void) {
+        var next = colorGrading
+        edit(&next)
+        next = Self.normalizedGrading(next)
+        guard next != colorGrading else { return }
+        SceneRenderSettings.colorGrading = next
+        colorGrading = next
+        onColorGradingChanged?(next)
+    }
+
     func setOcclusion(_ raw: Double) {
         occlusionRaw = raw
         onSetOcclusion?(raw)   // AppDelegate 가 decode·영속·폴링 타이머 재구성
     }
 
     func setPlaylistEnabled(_ on: Bool) {
-        playlist.enabled = on
-        playlistEnabled = on
-        playlistConfiguration = playlist.configuration
-        onPlaylistChanged?()
+        updatePlaylist(id: selectedPlaylistId) { $0.enabled = on }
     }
 
     func setPlaylistInterval(_ minutes: Int) {
-        playlist.intervalMinutes = minutes
-        playlistInterval = minutes
-        playlistConfiguration = playlist.configuration
-        onPlaylistChanged?()
+        updatePlaylist(id: selectedPlaylistId) { $0.delayMinutes = Double(max(1, minutes)) }
     }
 
-    /// 셔플(무작위 순서, w5d-playback) — NowPlayingBar 팝오버와 동일 저장소를 공유.
     func setPlaylistShuffle(_ on: Bool) {
-        playlist.shuffle = on
-        playlistShuffle = on
-        playlistConfiguration = playlist.configuration
-        onPlaylistChanged?()
+        updatePlaylist(id: selectedPlaylistId) { $0.shuffle = on }
     }
 
     var savedPlaylists: [PlaylistConfiguration] { playlist.savedPlaylists }
-    var selectedPlaylistId: String { playlist.selectedPlaylistId }
+    var selectedPlaylistId: String { playlistConfiguration.id }
 
-    func updatePlaylist(_ mutate: (inout PlaylistConfiguration) -> Void) {
-        var configuration = playlist.configuration
-        mutate(&configuration)
-        playlist.configuration = configuration
-        refreshPlaylist()
+    // SwiftUI가 이전 행에서 지연 전달한 입력을 새 선택에 적용하지 않는다.
+    private func isEditing(_ id: String) -> Bool {
+        id == playlistConfiguration.id && id == playlist.selectedPlaylistId
+    }
+
+    func editPlaylistName(_ name: String, id: String) {
+        guard isEditing(id) else { return }
+        playlistName = name
+    }
+
+    func updatePlaylist(id: String, _ mutate: (inout PlaylistConfiguration) -> Void) {
+        guard isEditing(id) else { return }
+        guard playlist.updateConfiguration(id: id, mutate) else { return }
         onPlaylistChanged?()
     }
 
     func selectPlaylist(_ id: String) {
-        _ = playlist.selectPlaylist(id: id)
-        refreshPlaylist()
+        guard playlist.selectPlaylist(id: id) else { return }
         onPlaylistChanged?()
     }
 
     func createPlaylist() {
         let name = playlistName.trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = playlist.createPlaylist(name: name.isEmpty ? NSLocalizedString("새 재생목록", comment: "새 목록 기본 이름") : name)
+        let previousID = selectedPlaylistId
+        guard playlist.createPlaylist(name: name.isEmpty ? NSLocalizedString("새 재생목록", comment: "새 목록 기본 이름") : name) != previousID else { return }
+        onPlaylistChanged?()
+    }
+
+    func renamePlaylist(id: String) {
+        guard isEditing(id) else { return }
+        guard playlist.renamePlaylist(id: id, name: playlistName) else { return }
         refreshPlaylist()
         onPlaylistChanged?()
     }
 
-    func renamePlaylist() {
-        playlist.renamePlaylist(id: playlist.selectedPlaylistId, name: playlistName)
-        refreshPlaylist()
+    func removePlaylist(id: String) {
+        guard isEditing(id), savedPlaylists.count > 1 else { return }
+        guard playlist.removePlaylist(id: id) else { return }
         onPlaylistChanged?()
     }
 
-    func removePlaylist() {
-        playlist.removePlaylist(id: playlist.selectedPlaylistId)
-        refreshPlaylist()
-        onPlaylistChanged?()
-    }
-
-    private func refreshPlaylist() {
-        playlistConfiguration = playlist.configuration
-        playlistName = playlistConfiguration.name
-        playlistEnabled = playlist.enabled
+    private func refreshPlaylist(preserveDraft: Bool = false) {
+        let next = playlist.configuration
+        if !preserveDraft || playlistConfiguration.id != next.id || playlistConfiguration.name != next.name {
+            playlistName = next.name
+        }
+        playlistConfiguration = next
+        playlistEnabled = next.enabled
         playlistInterval = playlist.intervalMinutes
-        playlistShuffle = playlist.shuffle
+        playlistShuffle = next.shuffle
     }
 
-    func setDaytimeEnd(entryId: String, value: Float) {
-        updatePlaylist { configuration in
+    func playlistTitle(for id: String) -> String {
+        library?.entries.first { $0.id == id }?.title ?? id
+    }
+
+    func playlistPresetOptions(for sourceID: String) -> [LibraryEntry] {
+        library?.playlistPresets(for: sourceID) ?? []
+    }
+
+    func setPlaylistPreset(_ presetID: String, for sourceID: String, playlistId: String) {
+        guard isEditing(playlistId), playlistConfiguration.ids.contains(sourceID) else { return }
+        if !presetID.isEmpty {
+            guard let entry = library?.entries.first(where: { $0.id == presetID }),
+                  library?.validatesPlaylistPreset(entry, for: sourceID) == true else { return }
+        }
+        updatePlaylist(id: playlistId) { $0.presetIDs[sourceID] = presetID.isEmpty ? nil : presetID }
+    }
+
+    func setDaytimeEnd(entryId: String, value: Float, playlistId: String) {
+        updatePlaylist(id: playlistId) { configuration in
             guard let index = configuration.ids.firstIndex(of: entryId) else { return }
             let endpoints = configuration.effectiveDaytimeEnds
             guard index < endpoints.count - 1 else { return }
@@ -269,8 +363,8 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    func movePlaylistEntry(_ id: String, offset: Int) {
-        updatePlaylist { configuration in
+    func movePlaylistEntry(_ id: String, offset: Int, playlistId: String) {
+        updatePlaylist(id: playlistId) { configuration in
             guard let index = configuration.ids.firstIndex(of: id),
                   configuration.ids.indices.contains(index + offset) else { return }
             let endpoints = configuration.effectiveDaytimeEnds
@@ -327,6 +421,11 @@ final class SettingsViewModel: ObservableObject {
     func setStillSync(_ on: Bool) {
         stillSync = on
         onSetStillSync?(on)
+    }
+
+    func setSaverSnapshots(_ enabled: Bool) {
+        saverSnapshots = enabled
+        onSetSaverSnapshot?(enabled)
     }
 
     func toggleSaver() {

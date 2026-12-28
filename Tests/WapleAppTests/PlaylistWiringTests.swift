@@ -100,6 +100,7 @@ final class PlaylistWiringTests: XCTestCase {
         let code = stripComments(try body(of: "private func advancePlaylist() {", in: try appDelegateSource()))
         XCTAssertTrue(code.contains("playlistDriver.requestAdvance("),
                       "수동 '다음 배경' 이 다른 경로를 타면 손으로 넘긴 것과 저절로 넘어간 것이 다른 순서를 걷는다")
+        XCTAssertTrue(code.contains("let keys = playlistScreenKeys()"), "수동 전환도 고정 화면을 제외한다")
         XCTAssertTrue(code.contains("requestPrimaryPlaylistCandidate("),
                       "수동 전진은 전역 선택을 옮겨야 한다 — 라이브러리 강조·하단 바가 그 값을 본다")
     }
@@ -141,7 +142,7 @@ final class PlaylistWiringTests: XCTestCase {
     }
 
     func testRestoreHandlesDeferredFailureInsteadOfTreatingPendingAsSuccess() throws {
-        let code = stripComments(try body(of: "private func restoreLastWallpaper() {",
+        let code = stripComments(try body(of: "func restoreLastWallpaper() {",
                                           in: try appDelegateSource()))
         XCTAssertTrue(code.contains("requestApply(entry: entry, folderURL: folder) {"))
         XCTAssertTrue(code.contains("handleRestoredWallpaperFailure()"),
@@ -186,7 +187,7 @@ final class PlaylistWiringTests: XCTestCase {
     /// **재생목록은 사용자가 못박은 화면을 건드리지 않는다.** 이 필터가 사라지면 `monitors.json`
     /// 설정이 매 회차 무시되는 것처럼 보인다(값은 남아 있는데 화면이 계속 바뀐다).
     func testPlaylistLeavesPinnedScreensAlone() throws {
-        let code = stripComments(try body(of: "private func playlistScreenKeys(includingAssigned: Bool = false) -> [String] {",
+        let code = stripComments(try body(of: "private func playlistScreenKeys() -> [String] {",
                                           in: try appDelegateSource()))
         XCTAssertTrue(code.contains("monitorStore.assignment(for: $0) == nil"),
                       "고정 화면 제외 규칙이 사라졌다 — 사용자가 지정한 배경을 재생목록이 덮는다")

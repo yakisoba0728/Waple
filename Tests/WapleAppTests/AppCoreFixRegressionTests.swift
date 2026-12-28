@@ -51,11 +51,12 @@ final class AppCoreFixRegressionTests: XCTestCase {
     func testStillOutputURL_includesSizeForSceneCapture() {
         let dir = URL(fileURLWithPath: "/s")
         let sized = StillWallpaper.outputURL(projectId: "abc 123!", size: CGSize(width: 2560, height: 1440), stillDir: dir)
-        XCTAssertEqual(sized.lastPathComponent, "abc-123-2560x1440.png",
+        XCTAssertTrue(sized.lastPathComponent.hasSuffix("-2560x1440.png"),
                        "씬 캡처는 크기별로 다른 파일 — 모니터 해상도가 달라도 스틸 공유 오염 없음")
         // 무크기(비디오 프레임/preview)는 기존 경로 규약 유지(DesktopIntegrationTests 와 동일 기대).
         let plain = StillWallpaper.outputURL(projectId: "abc 123!", stillDir: dir)
-        XCTAssertEqual(plain.lastPathComponent, "abc-123.png")
+        XCTAssertTrue(plain.lastPathComponent.hasPrefix("abc-123-"))
+        XCTAssertEqual(sized.lastPathComponent, plain.deletingPathExtension().lastPathComponent + "-2560x1440.png")
     }
 
     func testStillCacheKey_sizeDependentOnlyForSceneCapture() {

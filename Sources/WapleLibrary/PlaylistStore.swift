@@ -9,6 +9,9 @@ public struct PlaylistConfiguration: Codable, Equatable, Sendable {
     public var delayMinutes: Double
     public var mode: PlaylistMode
     public var ids: [String]
+    /// 원본 항목 ID → 같은 프로젝트를 가리키는 프리셋 설치의 라이브러리 ID.
+    public var presetIDs: [String: String]
+    public var playbackIDs: [String] { ids.map { presetIDs[$0] ?? $0 } }
     public var shuffle: Bool
     public var videoSequence: Bool
     public var updateOnPause: Bool
@@ -44,7 +47,7 @@ public struct PlaylistConfiguration: Codable, Equatable, Sendable {
 
     public init(id: String = "default", name: String = "Default", enabled: Bool = false,
                 delayMinutes: Double = 30, mode: PlaylistMode = .timer, ids: [String] = [],
-                shuffle: Bool = false, videoSequence: Bool = false, updateOnPause: Bool = false,
+                presetIDs: [String: String] = [:], shuffle: Bool = false, videoSequence: Bool = false, updateOnPause: Bool = false,
                 beginFirst: Bool = false, playIntro: Bool = false, daytimeEnds: [String: Float] = [:],
                 transitionConfigValue: Int = -1, transitionTimeMillis: Int = 1500,
                 transitionPool: [Int] = []) {
@@ -54,6 +57,7 @@ public struct PlaylistConfiguration: Codable, Equatable, Sendable {
         self.delayMinutes = delayMinutes
         self.mode = mode
         self.ids = ids
+        self.presetIDs = presetIDs
         self.shuffle = shuffle
         self.videoSequence = videoSequence
         self.updateOnPause = updateOnPause
@@ -67,7 +71,7 @@ public struct PlaylistConfiguration: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, enabled, delayMinutes, mode, ids, shuffle, videoSequence, updateOnPause
+        case id, name, enabled, delayMinutes, mode, ids, presetIDs, shuffle, videoSequence, updateOnPause
         case beginFirst, playIntro, daytimeEnds, transitionConfigValue, transitionTimeMillis, transitionPool
     }
 
@@ -79,6 +83,7 @@ public struct PlaylistConfiguration: Codable, Equatable, Sendable {
                   delayMinutes: try c.decodeIfPresent(Double.self, forKey: .delayMinutes) ?? 30,
                   mode: PlaylistMode(rawValue: try c.decodeIfPresent(Int.self, forKey: .mode) ?? 1) ?? .timer,
                   ids: try c.decodeIfPresent([String].self, forKey: .ids) ?? [],
+                  presetIDs: try c.decodeIfPresent([String: String].self, forKey: .presetIDs) ?? [:],
                   shuffle: try c.decodeIfPresent(Bool.self, forKey: .shuffle) ?? false,
                   videoSequence: try c.decodeIfPresent(Bool.self, forKey: .videoSequence) ?? false,
                   updateOnPause: try c.decodeIfPresent(Bool.self, forKey: .updateOnPause) ?? false,
@@ -98,6 +103,7 @@ public struct PlaylistConfiguration: Codable, Equatable, Sendable {
         try c.encode(delayMinutes, forKey: .delayMinutes)
         try c.encode(mode.rawValue, forKey: .mode)
         try c.encode(ids, forKey: .ids)
+        if !presetIDs.isEmpty { try c.encode(presetIDs, forKey: .presetIDs) }
         try c.encode(shuffle, forKey: .shuffle)
         try c.encode(videoSequence, forKey: .videoSequence)
         try c.encode(updateOnPause, forKey: .updateOnPause)
@@ -114,6 +120,9 @@ public struct PlaylistConfiguration: Codable, Equatable, Sendable {
         result.delayMinutes = delayMinutes.isFinite ? min(525600, max(0.01, delayMinutes)) : 30
         result.transitionTimeMillis = max(0, transitionTimeMillis)
         let membership = Set(ids)
+        result.presetIDs = presetIDs.filter {
+            membership.contains($0.key) && !$0.value.isEmpty && $0.value != $0.key
+        }
         result.daytimeEnds = daytimeEnds.reduce(into: [:]) { output, item in
             guard membership.contains(item.key), item.value.isFinite else { return }
             output[item.key] = min(1, max(0, item.value))
@@ -179,7 +188,10 @@ public final class PlaylistStore {
     }
 
     private let fileURL: URL
-    private var model = Model() { didSet { save() } }
+    /// 화면별 재생 커서가 움직일 때는 열려 있는 이름 편집을 건드리지 않는다.
+    public static let playlistsDidChange = Notification.Name("WapleLibrary.playlistsDidChange")
+    public var onSaveFailure: (() -> Void)?
+    private var model = Model()
     /// 로드 시 손상(파일은 있으나 디코드 실패) 발견 → 다음 save() 가 덮어쓰기 전에 백업(데이터 손실 방지).
     private var corrupt = false
     /// 로드 시 읽기 자체가 실패(권한·잠금 등 일시적) → 원본이 멀쩡할 수 있어 save() 를 건너뛴다.
@@ -188,7 +200,6 @@ public final class PlaylistStore {
     public init(baseDirectory: URL) {
         fileURL = baseDirectory.appendingPathComponent("playlist.json")
         guard let data = readStoreFile(fileURL, what: "playlist.json", note: "starting default", loadFailed: &loadFailed) else { return }
-        // init 내 직접 대입이라 didSet(save) 미발동 — 로드가 파일을 되쓰지 않는다.
         do { model = try JSONDecoder().decode(Model.self, from: data) }
         catch { NSLog("%@", "[Waple] playlist.json corrupt — preserving, starting default: \(error)"); corrupt = true }
     }
@@ -198,18 +209,26 @@ public final class PlaylistStore {
 
     public var configuration: PlaylistConfiguration {
         get { model.configurations.first { $0.id == model.selectedPlaylistId } ?? model.configurations[0] }
-        set {
-            guard let index = model.configurations.firstIndex(where: { $0.id == model.selectedPlaylistId }) else { return }
-            let previous = model.configurations[index]
-            var value = newValue.normalized()
-            // Earlier versions persisted the implicit midnight boundary as an explicit value.
-            if let previousLast = previous.ids.last, let newLast = value.ids.last,
-               !previous.ids.contains(newLast), value.daytimeEnds[previousLast] == 1 {
-                value.daytimeEnds.removeValue(forKey: previousLast)
-            }
-            value.id = model.selectedPlaylistId
-            model.configurations[index] = value
+        set { updateConfiguration(id: selectedPlaylistId) { $0 = newValue } }
+    }
+
+    @discardableResult
+    public func updateConfiguration(id: String, _ edit: (inout PlaylistConfiguration) -> Void) -> Bool {
+        guard id == selectedPlaylistId, let index = model.configurations.firstIndex(where: { $0.id == id })
+        else { return false }
+        let previous = model.configurations[index]
+        var value = previous
+        edit(&value)
+        value = value.normalized()
+        // Earlier versions persisted the implicit midnight boundary as an explicit value.
+        if let previousLast = previous.ids.last, let newLast = value.ids.last,
+           !previous.ids.contains(newLast), value.daytimeEnds[previousLast] == 1 {
+            value.daytimeEnds.removeValue(forKey: previousLast)
         }
+        value.id = id
+        var next = model
+        next.configurations[index] = value
+        return commit(next)
     }
 
     public func configuration(for screenKey: String? = nil) -> PlaylistConfiguration {
@@ -220,7 +239,7 @@ public final class PlaylistStore {
 
     public var currentByScreen: [String: String] {
         get { model.currentByScreen }
-        set { if model.currentByScreen != newValue { model.currentByScreen = newValue } }
+        set { var next = model; next.currentByScreen = newValue; commit(next) }
     }
 
     public var enabled: Bool {
@@ -253,54 +272,62 @@ public final class PlaylistStore {
         var next = model
         next.configurations.append(value)
         next.selectedPlaylistId = value.id
-        model = next
-        return value.id
+        return commit(next) ? value.id : selectedPlaylistId
     }
 
     @discardableResult
     public func selectPlaylist(id: String) -> Bool {
         guard model.configurations.contains(where: { $0.id == id }) else { return false }
-        if model.selectedPlaylistId != id { model.selectedPlaylistId = id }
-        return true
+        var next = model
+        next.selectedPlaylistId = id
+        return commit(next)
     }
 
-    public func renamePlaylist(id: String, name: String) {
+    @discardableResult
+    public func renamePlaylist(id: String, name: String) -> Bool {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, let index = model.configurations.firstIndex(where: { $0.id == id }) else { return }
-        model.configurations[index].name = name
+        guard !name.isEmpty, let index = model.configurations.firstIndex(where: { $0.id == id }) else { return false }
+        var next = model
+        next.configurations[index].name = name
+        return commit(next)
     }
 
-    public func removePlaylist(id: String) {
-        guard model.configurations.count > 1, model.configurations.contains(where: { $0.id == id }) else { return }
+    @discardableResult
+    public func removePlaylist(id: String) -> Bool {
+        guard model.configurations.count > 1, model.configurations.contains(where: { $0.id == id }) else { return false }
         var next = model
         next.configurations.removeAll { $0.id == id }
         next.assignments = next.assignments.filter { $0.value != id }
         if next.selectedPlaylistId == id { next.selectedPlaylistId = next.configurations[0].id }
-        model = next
+        return commit(next)
     }
 
-    public func assignPlaylist(_ id: String?, toScreen screenKey: String) {
-        guard !screenKey.isEmpty else { return }
-        if let id, !model.configurations.contains(where: { $0.id == id }) { return }
-        if model.assignments[screenKey] != id { model.assignments[screenKey] = id }
+    @discardableResult
+    public func assignPlaylist(_ id: String?, toScreen screenKey: String) -> Bool {
+        guard !screenKey.isEmpty else { return false }
+        if let id, !model.configurations.contains(where: { $0.id == id }) { return false }
+        var next = model
+        next.assignments[screenKey] = id
+        return commit(next)
     }
 
     public func assignedPlaylistId(forScreen screenKey: String) -> String? { model.assignments[screenKey] }
 
     /// 순환: current 다음 항목. current 가 목록에 없거나 nil → 첫 항목. 빈 목록 → nil.
     public func next(after current: String?) -> String? {
-        let ids = configuration.ids
+        let ids = configuration.playbackIDs
         guard !ids.isEmpty else { return nil }
         guard let cur = current, let i = ids.firstIndex(of: cur) else { return ids.first }
         return ids[(i + 1) % ids.count]
     }
 
     /// 참여 토글(있으면 제거, 없으면 끝에 추가).
-    public func toggle(_ id: String) {
-        var value = configuration
-        if let index = value.ids.firstIndex(of: id) { value.ids.remove(at: index) }
-        else { value.ids.append(id) }
-        configuration = value
+    @discardableResult
+    public func toggle(_ id: String) -> Bool {
+        updateConfiguration(id: selectedPlaylistId) { value in
+            if let index = value.ids.firstIndex(of: id) { value.ids.remove(at: index) }
+            else { value.ids.append(id) }
+        }
     }
 
     /// 라이브러리 제거 연동: 모든 저장된 목록·시간대·화면 선택의 orphan 정리.
@@ -308,26 +335,23 @@ public final class PlaylistStore {
         var next = model
         for index in next.configurations.indices {
             next.configurations[index].ids.removeAll { $0 == id }
+            next.configurations[index].presetIDs = next.configurations[index].presetIDs.filter { $0.value != id }
             next.configurations[index] = next.configurations[index].normalized()
         }
         next.currentByScreen = next.currentByScreen.filter { $0.value != id }
-        if next != model { model = next }
+        commit(next)
     }
 
-    private func save() {
-        guard !loadFailed else {
-            NSLog("%@", "[Waple] playlist.json save skipped — earlier read failed transiently, avoiding clobber")
-            return
+    @discardableResult
+    private func commit(_ next: Model) -> Bool {
+        guard next != model else { return true }
+        guard saveStoreFile(next, at: fileURL, loadFailed: loadFailed, corrupt: &corrupt) else {
+            onSaveFailure?()
+            return false
         }
-        guard backupCorruptStoreFile(fileURL, &corrupt) else {
-            NSLog("%@", "[Waple] playlist save skipped — corrupt original backup failed, avoiding clobber")
-            return
-        }
-        do {
-            let data = try JSONEncoder().encode(model)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            NSLog("%@", "[Waple] playlist save failed: \(error)")
-        }
+        let edited = next.selectedPlaylistId != model.selectedPlaylistId || next.configurations != model.configurations
+        model = next
+        if edited { NotificationCenter.default.post(name: Self.playlistsDidChange, object: self) }
+        return true
     }
 }

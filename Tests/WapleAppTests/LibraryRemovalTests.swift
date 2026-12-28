@@ -1,5 +1,6 @@
 import XCTest
 import WapleLibrary
+import WapleRender
 @testable import Waple
 
 final class LibraryRemovalTests: XCTestCase {
@@ -25,6 +26,28 @@ final class LibraryRemovalTests: XCTestCase {
         let json: [String: Any] = ["type": "video", "file": "a.mp4", "title": id]
         try! JSONSerialization.data(withJSONObject: json).write(to: folder.appendingPathComponent("project.json"))
         return folder
+    }
+
+    func testRemovingInstallationResetsVolumeAndRateOnlyAfterSuccessfulIndexWrite() throws {
+        let base = tempDir()
+        let store = LibraryStore(baseDirectory: base)
+        let entry = try store.importFolder(makeWallpaper(id: "volume"))
+        defer { VideoSettings.reset(id: entry.id) }
+        let vm = LibraryViewModel(store: store, playlist: PlaylistStore(baseDirectory: base),
+                                  monitors: MonitorAssignmentStore(baseDirectory: base),
+                                  favorites: FavoritesStore(baseDirectory: base), folders: FolderStore(baseDirectory: base))
+        VideoSettings.setVolume(0.8, id: entry.id)
+        VideoSettings.setRate(1.5, id: entry.id)
+        let held = base.appendingPathExtension("moved")
+        try FileManager.default.moveItem(at: base, to: held)
+        defer { try? FileManager.default.removeItem(at: held) }
+        vm.remove(entry)
+        XCTAssertEqual(VideoSettings.volume(id: entry.id), 0.8)
+        XCTAssertEqual(VideoSettings.rate(id: entry.id), 1.5)
+        try FileManager.default.moveItem(at: held, to: base)
+        vm.remove(entry)
+        XCTAssertEqual(VideoSettings.volume(id: entry.id), 0)
+        XCTAssertEqual(VideoSettings.rate(id: entry.id), 1)
     }
 
     func testRemoveClearsAllStores() throws {

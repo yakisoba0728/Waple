@@ -58,6 +58,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             playbackSection
+            colorGradingSection
             playbackPolicySection
             wallpaperPolicySection
             audioInputSection
@@ -94,13 +95,15 @@ struct SettingsView: View {
             Picker("프레임 상한", selection: Binding(get: { vm.maxFPS }, set: { vm.setMaxFPS($0) })) {
                 ForEach(SceneFPSCap.allCases, id: \.self) { Self.fpsLabel($0).tag($0) }
             }
-            Toggle("동영상 소리 출력", isOn: Binding(get: { vm.videoOutputEnabled },
+            Toggle("배경 소리 출력", isOn: Binding(get: { vm.videoOutputEnabled },
                 set: { vm.setVideoOutputEnabled($0) }))
             Toggle("창이 닫혀 있을 때 시스템 알림", isOn: Binding(get: { vm.notificationsEnabled },
                 set: { vm.setSystemNotices($0) }))
         } header: {
             Text("배경 재생")
         } footer: {
+            Text("가림 설정은 다른 창이 화면을 덮은 비율을 기준으로 합니다. 이 옵션을 꺼도 macOS가 배경 창을 숨기면 렌더링이 멈출 수 있습니다.")
+                .font(Typography.caption).foregroundStyle(.secondary)
             Text("프레임 상한은 장면(씬) 배경에만 적용됩니다 — 동영상·웹 배경은 자체 페이싱을 씁니다.")
                 .font(Typography.caption).foregroundStyle(.secondary)
         }
@@ -115,6 +118,47 @@ struct SettingsView: View {
     /// 축별 선택지는 `PlaybackTrigger.allowedActions(multiMonitor:)` 가 정한다 — WE 의 UI
     /// 빌더에서 그대로 옮긴 표라 여기서 다시 정하지 않는다(축마다 `mute`/`stop`/`pauseall`
     /// 허용 여부가 다르다).
+    private var colorGradingSection: some View {
+        Section {
+            Toggle("색 조정", isOn: Binding(get: { vm.colorGrading.enabled },
+                set: { value in vm.updateColorGrading { $0.enabled = value } }))
+            if vm.colorGrading.enabled {
+                colorSlider(Text("밝기"), \.brightness)
+                colorSlider(Text("대비"), \.contrast)
+                colorSlider(Text("채도"), \.saturation)
+                colorSlider(Text("색조"), \.hue, range: -0.5...0.5, degrees: true)
+            }
+            Picker("색상표 (3D LUT)", selection: Binding(get: { vm.colorGrading.lutName ?? "" },
+                set: { name in vm.updateColorGrading { $0.lutName = name.isEmpty ? nil : name } })) {
+                Text("없음").tag("")
+                ForEach(vm.availableLUTs, id: \.self) { name in Text(verbatim: name).tag(name) }
+                if let name = vm.colorGrading.lutName, !vm.availableLUTs.contains(name) {
+                    Text("사용할 수 없는 색상표").tag(name).disabled(true)
+                }
+            }
+            if vm.colorGrading.lutName != nil { colorSlider(Text("색상표 강도"), \.lutAmount, range: 0...1) }
+            Button("색 보정 초기화") { vm.updateColorGrading { $0 = SceneColorGradingSettings() } }
+                .disabled(vm.colorGrading == SceneColorGradingSettings())
+        } header: {
+            Text("장면 색 보정")
+        } footer: {
+            Text("모든 장면에 적용합니다. 색상표는 각 장면이나 공유 에셋의 materials/lut 폴더에 있는 3D TEX 파일을 사용합니다.")
+                .font(Typography.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func colorSlider(_ title: Text, _ key: WritableKeyPath<SceneColorGradingSettings, Float>,
+                             range: ClosedRange<Float> = 0...2, degrees: Bool = false) -> some View {
+        let value = vm.colorGrading[keyPath: key]
+        return HStack {
+            Slider(value: Binding(get: { vm.colorGrading[keyPath: key] },
+                set: { newValue in vm.updateColorGrading { $0[keyPath: key] = newValue } }),
+                in: range, step: 0.01) { title }
+            Text(verbatim: String(format: degrees ? "%.0f°" : "%.0f%%", value * (degrees ? 360 : 100)))
+                .font(Typography.metricBody).frame(minWidth: 50, alignment: .trailing)
+        }
+    }
+
     private var playbackPolicySection: some View {
         Section {
             ForEach(PlaybackTrigger.allCases, id: \.self) { trigger in
@@ -130,6 +174,14 @@ struct SettingsView: View {
             Button("Wallpaper Engine 기본값으로 되돌리기") { vm.resetPlaybackPolicy() }
             Toggle("메모리 압박 시 자원 해제", isOn: Binding(
                 get: { vm.playbackPolicy.pauseVRAM }, set: { vm.setResourcePressureEnabled($0) }))
+            Toggle("화면 잠금이나 사용자 전환 중 일시정지", isOn: Binding(
+                get: { vm.pauseWhenLocked }, set: { vm.setPauseWhenLocked($0) }))
+            Toggle("같은 로그인 세션의 앱에서 재생 제어 허용", isOn: Binding(
+                get: { vm.allowsPlaybackRequests }, set: { vm.setAllowsPlaybackRequests($0) }))
+            if vm.allowsPlaybackRequests {
+                Text("다른 앱에서 일시정지, 중지, 음소거를 요청할 수 있습니다. 이 옵션을 끄면 외부 요청을 모두 해제합니다.")
+                    .font(Typography.caption).foregroundStyle(.secondary)
+            }
         } header: {
             Text("자동 정지 규칙")
         } footer: {
@@ -238,45 +290,54 @@ struct SettingsView: View {
     }
 
     private var playlistSection: some View {
-        Section {
+        let playlistId = vm.selectedPlaylistId
+        return Section {
             Picker("저장된 재생목록", selection: Binding(get: { vm.selectedPlaylistId }, set: { vm.selectPlaylist($0) })) {
                 ForEach(vm.savedPlaylists, id: \.id) { Text($0.name).tag($0.id) }
             }
-            TextField("재생목록 이름", text: $vm.playlistName)
+            TextField("재생목록 이름", text: Binding(get: { vm.playlistName },
+                set: { vm.editPlaylistName($0, id: playlistId) }))
+                .id(playlistId)
             HStack {
                 Button("새 재생목록") { vm.createPlaylist() }
-                Button("이름 변경") { vm.renamePlaylist() }
-                Button("재생목록 삭제", role: .destructive) { vm.removePlaylist() }
+                Button("이름 변경") { vm.renamePlaylist(id: playlistId) }
+                Button("재생목록 삭제", role: .destructive) { vm.removePlaylist(id: playlistId) }
                     .disabled(vm.savedPlaylists.count < 2)
             }
             Toggle("자동 전환",
-                   isOn: Binding(get: { vm.playlistEnabled }, set: { vm.setPlaylistEnabled($0) }))
+                   isOn: Binding(get: { vm.playlistEnabled }, set: { value in vm.updatePlaylist(id: playlistId) { $0.enabled = value } }))
             Picker("전환 방식", selection: Binding(get: { vm.playlistConfiguration.mode },
-                set: { mode in vm.updatePlaylist { $0.mode = mode } })) {
+                set: { mode in vm.updatePlaylist(id: playlistId) { $0.mode = mode } })) {
                 Text("간격마다").tag(PlaylistMode.timer)
+                Text("로그인할 때만").tag(PlaylistMode.logon)
                 Text("시간대별").tag(PlaylistMode.daytime)
                 Text("요일별").tag(PlaylistMode.dayOfWeek)
                 Text("자동 전환 안 함").tag(PlaylistMode.never)
             }
+            if vm.playlistConfiguration.mode == .logon {
+                Text("macOS 로그인 항목으로 Waple이 시작될 때 한 번 전환합니다. 설정에서 로그인 시 자동 시작을 켜세요.")
+                    .font(Typography.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Text("전환 간격(분)")
                 TextField("전환 간격(분)", value: Binding(get: { vm.playlistConfiguration.delayMinutes },
-                    set: { delay in vm.updatePlaylist { $0.delayMinutes = delay } }), format: .number)
+                    set: { delay in vm.updatePlaylist(id: playlistId) { $0.delayMinutes = delay } }), format: .number)
                     .frame(width: 100)
             }
             .font(Typography.metricBody)   // 자리수가 바뀌어도 라벨 폭이 튀지 않게
             .disabled(!vm.playlistEnabled || vm.playlistConfiguration.mode != .timer)
             Toggle("셔플(무작위 순서)",
-                   isOn: Binding(get: { vm.playlistShuffle }, set: { vm.setPlaylistShuffle($0) }))
+                   isOn: Binding(get: { vm.playlistShuffle }, set: { value in vm.updatePlaylist(id: playlistId) { $0.shuffle = value } }))
             Toggle("동영상이 끝나면 전환", isOn: Binding(get: { vm.playlistConfiguration.videoSequence },
-                set: { value in vm.updatePlaylist { $0.videoSequence = value } }))
+                set: { value in vm.updatePlaylist(id: playlistId) { $0.videoSequence = value } }))
+                .disabled(vm.playlistConfiguration.mode != .timer)
             Toggle("일시정지 중에도 전환", isOn: Binding(get: { vm.playlistConfiguration.updateOnPause },
-                set: { value in vm.updatePlaylist { $0.updateOnPause = value } }))
+                set: { value in vm.updatePlaylist(id: playlistId) { $0.updateOnPause = value } }))
             Toggle("시작할 때 첫 배경 적용", isOn: Binding(get: { vm.playlistConfiguration.beginFirst },
-                set: { value in vm.updatePlaylist { $0.beginFirst = value } }))
+                set: { value in vm.updatePlaylist(id: playlistId) { $0.beginFirst = value } }))
                 .disabled(vm.playlistConfiguration.mode != .timer)
             Toggle("첫 배경을 인트로로 한 번 재생", isOn: Binding(get: { vm.playlistConfiguration.playIntro },
-                set: { value in vm.updatePlaylist { $0.playIntro = value } }))
+                set: { value in vm.updatePlaylist(id: playlistId) { $0.playIntro = value } }))
                 .disabled(!vm.playlistConfiguration.beginFirst || vm.playlistConfiguration.mode != .timer)
             playlistSlots
             if vm.playlistConfiguration.mode == .dayOfWeek && vm.playlistConfiguration.ids.count > 7 {
@@ -291,7 +352,8 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var playlistSlots: some View {
-        if vm.playlistConfiguration.mode == .daytime || vm.playlistConfiguration.mode == .dayOfWeek {
+        let playlistId = vm.selectedPlaylistId
+        if !vm.playlistConfiguration.ids.isEmpty {
             let endpoints = vm.playlistConfiguration.effectiveDaytimeEnds
             ForEach(Array(vm.playlistConfiguration.ids.enumerated()), id: \.element) { index, id in
                 VStack(alignment: .leading) {
@@ -300,20 +362,34 @@ struct SettingsView: View {
                             let weekdays = Calendar.current.weekdaySymbols
                             Text(weekdays[(Calendar.current.firstWeekday - 1 + index) % 7])
                         }
-                        Text(id).lineLimit(1)
+                        Text(vm.playlistTitle(for: id)).lineLimit(1)
                         Spacer()
-                        Button { vm.movePlaylistEntry(id, offset: -1) } label: {
+                        Button { vm.movePlaylistEntry(id, offset: -1, playlistId: playlistId) } label: {
                             Label("위로", systemImage: "chevron.up")
                         }.disabled(index == 0)
-                        Button { vm.movePlaylistEntry(id, offset: 1) } label: {
+                        Button { vm.movePlaylistEntry(id, offset: 1, playlistId: playlistId) } label: {
                             Label("아래로", systemImage: "chevron.down")
                         }.disabled(index == vm.playlistConfiguration.ids.count - 1)
+                    }
+                    let presets = vm.playlistPresetOptions(for: id)
+                    let selected = vm.playlistConfiguration.presetIDs[id] ?? ""
+                    if !presets.isEmpty || !selected.isEmpty {
+                        Picker("배경 프리셋", selection: Binding(get: { selected },
+                            set: { vm.setPlaylistPreset($0, for: id, playlistId: playlistId) })) {
+                            Text("원본 사용").tag("")
+                            ForEach(presets, id: \.id) { preset in
+                                Text(preset.title).tag(preset.id)
+                            }
+                            if !selected.isEmpty, !presets.contains(where: { $0.id == selected }) {
+                                Text("사용할 수 없는 프리셋").tag(selected).disabled(true)
+                            }
+                        }
                     }
                     if vm.playlistConfiguration.mode == .daytime {
                         let end = endpoints[index]
                         HStack {
                             Slider(value: Binding(get: { Double(end) },
-                                set: { vm.setDaytimeEnd(entryId: id, value: Float($0)) }), in: 0...1, step: 1.0 / 1440) {
+                                set: { vm.setDaytimeEnd(entryId: id, value: Float($0), playlistId: playlistId) }), in: 0...1, step: 1.0 / 1440) {
                                 Text("시간대 종료")
                             }.disabled(index == vm.playlistConfiguration.ids.count - 1)
                             let minutes = safeInt(Double(end * 1440)) ?? 0
@@ -327,10 +403,11 @@ struct SettingsView: View {
     }
 
     private var transitionSection: some View {
-        Section {
+        let playlistId = vm.selectedPlaylistId
+        return Section {
             Picker("재생목록 전환 효과", selection: Binding(
                 get: { vm.playlistConfiguration.transitionConfigValue },
-                set: { value in vm.updatePlaylist { $0.transitionConfigValue = value } })) {
+                set: { value in vm.updatePlaylist(id: playlistId) { $0.transitionConfigValue = value } })) {
                 ForEach(PlaylistTransitionKind.allCases, id: \.self) { kind in
                     Text(kind.weDisplayName).tag(kind.weConfigValue)
                 }
@@ -338,7 +415,7 @@ struct SettingsView: View {
             Stepper(String(format: NSLocalizedString("전환 시간: %lld밀리초", comment: "전환 시간"),
                            vm.playlistConfiguration.transitionTimeMillis), value: Binding(
                 get: { vm.playlistConfiguration.transitionTimeMillis },
-                set: { value in vm.updatePlaylist { $0.transitionTimeMillis = value } }), in: 0...3000, step: 50)
+                set: { value in vm.updatePlaylist(id: playlistId) { $0.transitionTimeMillis = value } }), in: 0...3000, step: 50)
             if vm.playlistConfiguration.transitionConfigValue == PlaylistTransitionKind.random.weConfigValue {
                 DisclosureGroup("무작위 전환에 포함할 효과") {
                     ForEach(PlaylistTransitionKind.allEffects, id: \.self) { kind in
@@ -346,7 +423,7 @@ struct SettingsView: View {
                             let pool = vm.playlistConfiguration.transitionPool
                             return pool.isEmpty || pool.contains(kind.weConfigValue)
                         }, set: { included in
-                            vm.updatePlaylist { configuration in
+                            vm.updatePlaylist(id: playlistId) { configuration in
                                 var pool = configuration.transitionPool.isEmpty
                                     ? PlaylistTransitionKind.allEffects.map(\.weConfigValue) : configuration.transitionPool
                                 if included && !pool.contains(kind.weConfigValue) { pool.append(kind.weConfigValue) }
@@ -395,6 +472,11 @@ struct SettingsView: View {
                     .disabled(!saver.canToggle)
                 }
             }
+            Toggle("화면보호기에 정지 이미지 허용", isOn: Binding(
+                get: { vm.saverSnapshots }, set: { vm.setSaverSnapshots($0) }))
+                .disabled(!saver.canToggle)
+            Text("재생 가능한 동영상이 없으면 이미지·장면·웹의 한 프레임을 저장해 표시합니다. 웹에 보이는 개인 정보도 포함될 수 있습니다.")
+                .font(Typography.caption).foregroundStyle(.secondary)
             if let message = vm.statusMessage {
                 // 이 문자열은 **생산 지점(SettingsViewModel)에서 이미 현지화됐다** — Text(String)
                 // 오버로드는 번역하지 않으므로 여기서 감싸 봐야 늦다(청사진 §5.0 의 권장 (a)).

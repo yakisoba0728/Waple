@@ -50,7 +50,7 @@ struct SelectionPanelView: View {
             header(entry, supported: supported)
             Divider()
             if supported {
-                WallpaperPermissionControls(entry: entry) {
+                WallpaperPermissionControls(entry: entry, type: viewModel.playbackType(for: entry)) {
                     viewModel.refreshPlaybackPermissions(for: entry)
                 }
                 .id(entry.userStateID)
@@ -157,14 +157,14 @@ struct SelectionPanelView: View {
 
     /// 유형 + 미지원 꼬리표 한 줄. 조립을 뷰 밖으로 뺀 이유는 두 가지다.
     ///
-    /// 종전에는 `유형라벨 + " · 지원 예정"` 문자열 덧셈이었다. 앞쪽은 이미 번역된 값인데
-    /// 뒤쪽 꼬리표는 생 한국어라, 영어 시스템에서 "Video · 지원 예정" 처럼 반만 번역된 줄이
+    /// 종전에는 `유형라벨 + " · 미지원"` 문자열 덧셈이었다. 앞쪽은 이미 번역된 값인데
+    /// 뒤쪽 꼬리표는 생 한국어라, 영어 시스템에서 "Video · 미지원" 처럼 반만 번역된 줄이
     /// 나온다. 완성된 문자열을 넘기려면 꼬리표까지 포함해 포맷 지정자로 조립해야 한다.
     /// 그리고 뷰 빌더 안에서 조건 분기로 문자열을 만들면 그 자리의 식이 길어진다(타입체커).
     private func metaLine(_ entry: LibraryEntry, supported: Bool) -> String {
         let type = NowPlayingSubtitle.typeLabel(entry.typeRaw)
         guard !supported else { return type }
-        return String(format: NSLocalizedString("%@ · 지원 예정", comment: "미지원 배경 메타 줄"), type)
+        return String(format: NSLocalizedString("%@ · 미지원", comment: "미지원 배경 메타 줄"), type)
     }
 
     // MARK: - 액션
@@ -179,10 +179,11 @@ struct SelectionPanelView: View {
             }
             .frame(maxWidth: .infinity)
             folderMenu(entry)
-            if WallpaperType.from(entry.typeRaw) == .web {
-                Button { viewModel.onOpenInteraction?() } label: {
+            if viewModel.playbackType(for: entry) == .web {
+                Button { viewModel.openInteraction(for: entry, applying: false) } label: {
                     Label("조작 창 열기", systemImage: "cursorarrow.click").frame(maxWidth: .infinity)
                 }
+                .disabled(!viewModel.playbackContainsEntry(entry.id))
             }
             removeButton()
         }
@@ -342,29 +343,30 @@ struct SelectionPanelView: View {
 
 private struct WallpaperPermissionControls: View {
     let entry: LibraryEntry
+    let type: WallpaperType
     let refreshPlayback: () -> Void
     @State private var webMedia: Bool
     @State private var sceneScripts: Bool
 
-    init(entry: LibraryEntry, refreshPlayback: @escaping () -> Void) {
+    init(entry: LibraryEntry, type: WallpaperType, refreshPlayback: @escaping () -> Void) {
         self.entry = entry
+        self.type = type
         self.refreshPlayback = refreshPlayback
         _webMedia = State(initialValue: UserPropertyStore.allowsWebMedia(id: entry.userStateID))
         _sceneScripts = State(initialValue: UserPropertyStore.allowsSceneScripts(id: entry.userStateID))
     }
 
     var body: some View {
-        let type = WallpaperType.from(entry.typeRaw)
-        if type == .web || type == .scene || type == .preset {
+        if type == .web || type == .scene {
             DisclosureGroup("배경화면 권한") {
                 VStack(alignment: .leading, spacing: Space.controlGap) {
-                    if type == .web || type == .preset {
+                    if type == .web {
                         Toggle("시스템 오디오 정보 공유", isOn: $webMedia)
                         Text("이 배경과 배경이 불러온 웹 스크립트에 소리 스펙트럼과 재생 중인 미디어 정보를 공유합니다.")
                             .font(Typography.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if type == .scene || type == .preset {
+                    if type == .scene {
                         Toggle("이 배경의 씬 스크립트 허용", isOn: $sceneScripts)
                         Text("신뢰하는 배경에만 허용하세요. 느리거나 멈춘 스크립트는 Waple을 멈추게 할 수 있습니다.")
                             .font(Typography.caption)

@@ -56,6 +56,7 @@ struct SidebarView: View {
             Label("전체", systemImage: "square.grid.2x2").tag(LibrarySelection.all)
             Label("씬", systemImage: "sparkles").tag(LibrarySelection.scene)
             Label("동영상", systemImage: "play.rectangle").tag(LibrarySelection.video)
+            Label("이미지", systemImage: "photo").tag(LibrarySelection.image)
             Label("웹", systemImage: "globe").tag(LibrarySelection.web)
             Label("즐겨찾기", systemImage: "heart").tag(LibrarySelection.favorites)
         } header: {

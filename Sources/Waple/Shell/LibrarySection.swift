@@ -16,6 +16,7 @@ enum LibrarySelection: Hashable {
     case all
     case scene
     case video
+    case image
     case web
     case favorites
     case folder(String)
@@ -67,7 +68,7 @@ enum LibrarySection {
         switch selection {
         case .discover: return .discover
         case .workshopSearch: return .workshopSearch
-        case .all, .scene, .video, .web, .favorites, .folder: return .library
+        case .all, .scene, .video, .image, .web, .favorites, .folder: return .library
         }
     }
 
@@ -103,6 +104,7 @@ enum LibrarySection {
         switch only {
         case .scene: return .scene
         case .video: return .video
+        case .image: return .image
         case .web: return .web
         // `.all` 은 필터 열거의 '무필터' 값이지 사이드바 행이 아니다 — 집합에 들어오면 표현 불가.
         case .all: return nil
@@ -113,6 +115,7 @@ enum LibrarySection {
         switch selection {
         case .scene: return [.scene]
         case .video: return [.video]
+        case .image: return [.image]
         case .web: return [.web]
         case .all, .favorites, .folder, .discover, .workshopSearch: return []
         }

@@ -176,4 +176,40 @@ final class PlaylistConfigurationStoreTests: XCTestCase {
         XCTAssertNil(store.assignedPlaylistId(forScreen: "stale"))
         XCTAssertEqual(try Data(contentsOf: file), data, "Decoding does not rewrite a user's file")
     }
+
+    func testPlaylistPresetsRoundTripMoveWithOriginalAndPruneReferencesAcrossPlaylists() throws {
+        let directory = try directory()
+        let store = PlaylistStore(baseDirectory: directory)
+        store.configuration = PlaylistConfiguration(enabled: true, mode: .logon, ids: ["a", "b"],
+            presetIDs: ["a": "variant", "b": "b", "unused": "other"])
+        let secondID = store.createPlaylist(name: "second")
+        store.configuration = PlaylistConfiguration(id: secondID, ids: ["a", "x"], presetIDs: ["a": "variant", "x": "extra"])
+        let restored = PlaylistStore(baseDirectory: directory)
+        XCTAssertEqual(restored.savedPlaylists.first?.mode, .logon)
+        XCTAssertEqual(restored.savedPlaylists.first?.presetIDs, ["a": "variant"])
+        XCTAssertEqual(restored.configuration.playbackIDs, ["variant", "extra"])
+        restored.ids = ["x", "a"]
+        XCTAssertEqual(restored.configuration.playbackIDs, ["extra", "variant"])
+        restored.remove("variant")
+        XCTAssertEqual(restored.savedPlaylists.first?.playbackIDs, ["a", "b"])
+        XCTAssertEqual(restored.configuration.playbackIDs, ["extra", "a"])
+        restored.toggle("x")
+        XCTAssertTrue(restored.configuration.presetIDs.isEmpty)
+        XCTAssertEqual(PlaylistStore(baseDirectory: directory).configuration.ids, ["a"])
+    }
+
+    func testFailedElapsedWriteRetainsLastCommittedClockAndRetries() throws {
+        let directory = try directory()
+        let file = directory.appendingPathComponent(PlaylistStateTimeStore.fileName)
+        let store = PlaylistStateTimeStore(baseDirectory: directory)
+        store.save(["screen": 5])
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        store.save(["screen": 12])
+        XCTAssertEqual(store.elapsedByScreen, ["screen": 5])
+        try FileManager.default.removeItem(at: file)
+        store.save(["screen": 14])
+        XCTAssertEqual(PlaylistStateTimeStore(baseDirectory: directory).elapsedByScreen, ["screen": 14])
+    }
+
 }

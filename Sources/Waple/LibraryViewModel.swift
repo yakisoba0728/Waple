@@ -29,16 +29,9 @@ enum WallpaperApplyResolution: Equatable {
     case cancelled
 }
 
-/// `@unchecked Sendable`: 이 뷰모델의 상태는 **메인 큐 한정**이다. `@Published` 대입은 전부 SwiftUI
-/// 갱신을 일으키므로 애초에 그럴 수밖에 없고, 유일한 오프메인 경로인 세 임포트(`importParent`/
-/// `importZip`/`importVideoFile`)는 무거운 I/O 만 `importQueue` 에서 하고 스토어 등록·`entries`
-/// 갱신은 `DispatchQueue.main.async` 홉 뒤에서 한다. 큐를 넘는 것은 `self` **참조**뿐이고,
-/// 그 참조를 역참조하는 곳은 전부 그 메인 홉 안이다.
-///
-/// ★ 2026-08-19 여기서 **실제 경합 하나를 고쳤다.** `importVideoFile` 이 `importQueue` 안에서
-/// `self.videoPrepare` 라는 `var` 를 직접 읽고 있었다 — 메인이 같은 순간 그 프로퍼티에 대입하면
-/// (테스트가 실제로 그렇게 한다) 동기화가 전혀 없다. 이제 큐에 들어가기 전 메인에서 값을 읽어
-/// 넘기고, 세 경로 모두 백그라운드 블록이 `self` 를 아예 캡처하지 않는다.
+/// 뷰모델과 @Published 상태는 메인 큐에서만 읽고 쓴다. 임포트 큐에는 동기화된
+/// LibraryStore와 메인에서 미리 읽은 불변 입력만 전달한다. 준비 클로저를 백그라운드에서
+/// 뷰모델을 통해 읽으면 메인에서 같은 변수를 바꾸는 것과 경합하므로 반드시 미리 복사한다.
 ///
 /// **원래 맞는 표기는 `@MainActor` 다.** 못 쓰는 이유는 코드가 아니라 빌드 구성이다 —
 /// `VideoRenderer` 가 같은 이유로 같은 결론을 적어 둔 것과 동일하다. 테스트 타깃은 아직
@@ -49,7 +42,19 @@ enum WallpaperApplyResolution: Equatable {
 /// `@MainActor` 로 올릴 때 그 테스트 넷이 전부 `@MainActor` 로 함께 올라간 이유가 이것이다).
 /// **그 네 파일을 같은 커밋에서 `@MainActor` 로 올릴 때 이 표기를 `@MainActor` 로 교체할 것.**
 final class LibraryViewModel: ObservableObject, @unchecked Sendable {
-    @Published private(set) var entries: [LibraryEntry] = []
+    private var presetTypes: [String: WallpaperType] = [:]
+    private var playlistPresetsByFolder: [URL: [LibraryEntry]]?
+    private struct WorkshopSourceStamp: Equatable {
+        let type: WallpaperType
+        let name: String?
+        let inode: UInt64
+        let size: UInt64
+        let modified: Date
+    }
+    private var workshopSources: [URL: (stamp: WorkshopSourceStamp, valid: Bool)] = [:]
+    @Published private(set) var entries: [LibraryEntry] = [] {
+        didSet { presetTypes.removeAll(); playlistPresetsByFolder = nil }
+    }
     @Published var selectedId: String?
     // MARK: - 브라우즈 상태(메인창 UI) — selectedId(=적용됨)와 구분되는 패널 포커스.
     @Published var focusedId: String?
@@ -99,8 +104,81 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     /// 전역 선택 엔트리(selectedId) — 하단 바 제목 표시, 디스플레이 시트 미할당 모니터 미리보기
     /// 폴백(w5d-displays) 등이 공유. 없으면 nil.
     var globalEntry: LibraryEntry? { entries.first { $0.id == selectedId } }
-    /// 하단 바 "현재:" 표시용 — 적용된(selectedId) 배경 제목.
-    var appliedTitle: String? { globalEntry?.title }
+    typealias PlaybackSlot = (screenKey: String, id: String, type: WallpaperType)
+    var playbackSlots: (() -> [PlaybackSlot])?
+    var canApplyGlobal: () -> Bool = { true }
+    var appliedTitle: String? { nowPlayingEntry?.title }
+
+    /// The global selection can be a dormant fallback when all connected screens are assigned.
+    var nowPlayingEntry: LibraryEntry? {
+        let mounted = playbackSlots?()
+        let ids = mounted?.sorted { $0.screenKey < $1.screenKey }.map(\.id)
+            ?? NowPlayingSubtitle.sortedAssignedIds(monitors.all)
+        let global = globalEntry.flatMap { mounted == nil || ids.contains($0.id) ? $0 : nil }
+        return NowPlayingSubtitle.displayedEntry(global: global, assignedIds: ids, entries: entries)
+    }
+
+    func playbackType(for entry: LibraryEntry) -> WallpaperType {
+        if let mounted = playbackSlots?().first(where: { $0.id == entry.id }) { return mounted.type }
+        let type = WallpaperType.from(entry.typeRaw)
+        guard type == .preset else { return type }
+        if let cached = presetTypes[entry.userStateID] { return cached }
+        guard let folder = store.resolveFolderURL(for: entry),
+              let project = try? ProjectJSONParser.parse(folderURL: folder),
+              let resolved = resolvePreset(project, folder: folder) else { return type }
+        presetTypes[entry.userStateID] = resolved.type
+        return resolved.type
+    }
+
+    func resolvePreset(_ project: WallpaperProject, folder: URL) -> WallpaperProject? {
+        PresetResolver.resolve(project: project, originalFolder: folder,
+            dependencyFolder: { id in
+                guard let match = self.store.entries.first(where: { $0.id == id })
+                    ?? self.store.entries.first(where: { $0.workshopItemID == id }) else { return nil }
+                return self.store.resolveFolderURL(for: match)
+            }, parse: { try? ProjectJSONParser.parse(folderURL: $0) })
+    }
+
+    /// 설정 창에서 같은 실제 원본을 쓰는 프리셋만 제시한다. 목록이 바뀌면 의존 관계를 다시 계산한다.
+    func playlistPresets(for sourceID: String) -> [LibraryEntry] {
+        guard let source = entries.first(where: { $0.id == sourceID }),
+              WallpaperType.from(source.typeRaw) != .preset, isSupported(source),
+              let folder = store.resolveFolderURL(for: source) else { return [] }
+        if playlistPresetsByFolder == nil {
+            var cache = [URL: [LibraryEntry]]()
+            for entry in entries where WallpaperType.from(entry.typeRaw) == .preset {
+                guard let root = presetSourceFolder(entry) else { continue }
+                cache[root, default: []].append(entry)
+            }
+            playlistPresetsByFolder = cache
+        }
+        return playlistPresetsByFolder?[folder.resolvingSymlinksInPath().standardizedFileURL] ?? []
+    }
+
+    private func presetSourceFolder(_ entry: LibraryEntry) -> URL? {
+        guard let folder = store.resolveFolderURL(for: entry),
+              let parsed = try? ProjectJSONParser.parse(folderURL: folder), parsed.type == .preset,
+              let resolved = resolvePreset(parsed, folder: folder), resolved.type.isSupportedInMVP else { return nil }
+        return resolved.folderURL.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    /// 저장된 바인딩이 다른 설치를 가리키게 된 경우 임의의 배경으로 전환하지 않는다.
+    func validatesPlaylistPreset(_ preset: LibraryEntry, for sourceID: String) -> Bool {
+        guard let source = entries.first(where: { $0.id == sourceID }),
+              WallpaperType.from(source.typeRaw) != .preset,
+              let folder = store.resolveFolderURL(for: source) else { return false }
+        return presetSourceFolder(preset) == folder.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    func openInteraction(for entry: LibraryEntry, applying: Bool) {
+        guard entries.contains(where: { $0.userStateID == entry.userStateID }),
+              playbackType(for: entry) == .web else { return }
+        guard applying else { onOpenInteraction?(entry); return }
+        let outcome = apply(entry) { [weak self] result in
+            if result == .applied { self?.onOpenInteraction?(entry) }
+        }
+        if outcome == .applied { onOpenInteraction?(entry) }
+    }
 
     /// 적용 요청을 AppDelegate 로 전달한다. `pending`은 선변환 중이므로 선택을
     /// 아직 영속하지 않고, AppDelegate의 실제 교체 성공 콜백을 받은 이 타입이 commit한다.
@@ -140,7 +218,7 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     /// 재생목록 변경 → 타이머 재구성 트리거.
     var onPlaylistChanged: (() -> Void)?
     /// 웹 조작 창 열기(적용된 웹 월페이퍼의 입력 프록시) — AppDelegate 주입.
-    var onOpenInteraction: (() -> Void)?
+    var onOpenInteraction: ((LibraryEntry) -> Void)?
     /// 툴바 설정 버튼 → AppDelegate.openSettings (SP5′).
     var onOpenSettings: (() -> Void)?
     /// 빈 라이브러리 상태의 "창작마당 열기" → MainWindowView 가 탭 전환(뷰 로컬 상태라 AppDelegate 아님).
@@ -159,6 +237,8 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     init(store: LibraryStore, playlist: PlaylistStore, monitors: MonitorAssignmentStore,
          favorites: FavoritesStore, folders: FolderStore, userShortcuts: UserShortcutStore? = nil) {
         self.store = store
+        let base = store.storageDirectory
+        self.videoPrepare = { VideoImport.prepare(from: $0, baseDirectory: base) }
         self.playlist = playlist
         self.monitors = monitors
         self.favorites = favorites
@@ -166,6 +246,7 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
         self.userShortcuts = userShortcuts ?? UserShortcutStore(baseDirectory: store.storageDirectory)
         self.entries = store.entries
         self.selectedId = store.selectedId
+        playlist.onSaveFailure = { [weak self] in self?.reportSaveFailure("playlist.json") }
         // F840: 어떤 입력이 바뀌든 ObservableObject 는 objectWillChange 를 먼저 낸다(willSet 시점) —
         // 그 순간 캐시를 버리면 다음 읽기가 새 값으로 다시 계산한다.
         invalidationCancellable = objectWillChange.sink { [weak self] _ in
@@ -173,12 +254,24 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
         }
     }
 
+    func reportSaveFailure(_ filename: String) {
+        onNotify?(String(format: NSLocalizedString("변경 내용을 저장하지 못했습니다. 저장 공간과 쓰기 권한을 확인하세요. (%@)",
+                                                  comment: "설정 저장 실패와 대상 파일"), filename))
+    }
+
     // MARK: - 재생목록/모니터별
 
     func isInPlaylist(_ entry: LibraryEntry) -> Bool { playlist.ids.contains(entry.id) }
 
-    func togglePlaylist(_ entry: LibraryEntry) {
-        playlist.toggle(entry.id)
+    func updatePlaylist(id: String, _ edit: (inout PlaylistConfiguration) -> Void) {
+        guard playlist.updateConfiguration(id: id, edit) else { return }
+        objectWillChange.send()
+        onPlaylistChanged?()
+    }
+
+    func togglePlaylist(_ entry: LibraryEntry, playlistId: String? = nil) {
+        if let playlistId, playlistId != playlist.selectedPlaylistId { return }
+        guard playlist.toggle(entry.id) else { return }
         objectWillChange.send()
         onPlaylistChanged?()
     }
@@ -186,13 +279,13 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     var screens: [(key: String, name: String)] { screensProvider?() ?? [] }
 
     func assign(_ entry: LibraryEntry, toScreen key: String) {
-        monitors.setAssignment(entry.id, for: key)
+        guard monitors.setAssignment(entry.id, for: key) else { return reportSaveFailure("monitors.json") }
         objectWillChange.send()
         onAssignmentsChanged?()
     }
 
     func clearAssignment(forScreen key: String) {
-        monitors.setAssignment(nil, for: key)
+        guard monitors.setAssignment(nil, for: key) else { return reportSaveFailure("monitors.json") }
         objectWillChange.send()
         onAssignmentsChanged?()
     }
@@ -213,12 +306,12 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     func isFavorite(_ entry: LibraryEntry) -> Bool { favorites.isFavorite(entry.id) }
 
     func toggleFavorite(_ entry: LibraryEntry) {
-        favorites.toggle(entry.id)
+        guard favorites.toggle(entry.id) else { return reportSaveFailure("favorites.json") }
         objectWillChange.send()
     }
 
     func moveToFolder(_ entry: LibraryEntry, folder: String?) {
-        folders.move(entry.id, to: folder)
+        guard folders.move(entry.id, to: folder) else { return reportSaveFailure("folders.json") }
         objectWillChange.send()
     }
 
@@ -230,7 +323,7 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     /// 곳이 보이지 않는다. 폴더 삭제 진입점이 인스펙터라 삭제하는 쪽과 보고 있는 쪽이 다를 수
     /// 있으므로, 정리를 스토어 호출부마다 맡기지 않고 여기 한 곳에 둔다.
     func deleteFolder(_ name: String) {
-        folders.removeFolder(name)
+        guard folders.removeFolder(name) else { return reportSaveFailure("folders.json") }
         if activeFolder == name { activeFolder = nil }
         objectWillChange.send()
     }
@@ -255,8 +348,8 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     /// AppDelegate also clears app-owned per-entry playback overrides through this hook.
     var onRemoveScriptStorage: ((LibraryEntry) -> Void)?
 
-    /// 라이브러리에서 제거(파일 보존) + 전 스토어 orphan 정리. 적용 중 배경은 계속 재생된다
-    /// (렌더러는 폴더를 직접 들고 있음) — Now Playing 표시는 '적용된 배경 없음'으로 떨어진다.
+    /// 라이브러리에서 제거하고 원본 파일은 보존한다. 보조 화면의 재생목록 항목을
+    /// 지우면 자동 전환을 꺼 두었더라도 전역 배경을 다시 배정한다.
     func remove(_ entry: LibraryEntry) {
         guard entries.contains(where: { $0.userStateID == entry.userStateID }) else { return }
         guard store.remove(id: entry.id) else {
@@ -273,13 +366,14 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
         // 경유 applyCurrentSelection 이 스테일 currentFolderURL 을 재적용해 제거된 배경을 되살리므로,
         // 그 전에 전역 선택을 비우는 통지(onGlobalSelectionRemoved)가 반드시 필요하다.
         let wasGlobalSelection = selectedId == entry.id
+        let wasOnSecondary = !wasGlobalSelection && playbackContainsEntry(entry.id)
         // F069: 재생목록에 없던 항목을 제거할 때도 무조건 onPlaylistChanged 를 호출하면 자동전환
         // 카운트다운이 불필요하게 리셋된다 — 제거 전에 실제 포함 여부를 확인해 두었다가 가드한다.
-        let wasInPlaylist = playlist.savedPlaylists.contains { $0.ids.contains(entry.id) }
+        let wasInPlaylist = playlist.savedPlaylists.contains { $0.ids.contains(entry.id) || $0.presetIDs.values.contains(entry.id) }
         playlist.remove(entry.id)
-        monitors.removeAssignments(entryId: entry.id)
-        favorites.remove(entry.id)
-        folders.removeEntry(entry.id)
+        if !monitors.removeAssignments(entryId: entry.id) { reportSaveFailure("monitors.json") }
+        if !favorites.remove(entry.id) { reportSaveFailure("favorites.json") }
+        if !folders.removeEntry(entry.id) { reportSaveFailure("folders.json") }
         // r3-M65: 속성 편집값도 함께 지운다. 종전엔 위 다섯 스토어만 정리해 `waple.userprops.<id>`
         // 가 UserDefaults 에 영구히 남았다 — 같은 id 를 다시 쓰는 경로(관리 폴더 **밖** 원본을
         // 다시 가져오기 · 고아 폴더 정리 후 재사용)에서 새 배경이 남의 편집값을 물려받는다.
@@ -288,6 +382,8 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
         // Mount resolution now preserves library identity. Delegate cleanup invalidates live
         // script stores as well as their file, so a delayed flush cannot resurrect removed data.
         UserPropertyStore.reset(id: entry.userStateID)
+        UserPropertyStore.resetPermissions(id: entry.userStateID)
+        VideoSettings.reset(id: entry.id)
         do { try userShortcuts.remove(entryID: entry.userStateID) }
         catch { onNotify?(NSLocalizedString("사용자 바로가기 연결을 지우지 못했습니다.", comment: "바로가기 제거 실패")) }
         onRemoveScriptStorage?(entry)
@@ -298,7 +394,7 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
         // F070: 전역 선택 정리 통지는 재적용 트리거(onAssignmentsChanged → applyCurrentSelection)보다
         // 먼저 본다 — 순서가 뒤집히면 스테일 currentFolderURL 의 재적용이 먼저 일어나 부활한다.
         if wasGlobalSelection { onGlobalSelectionRemoved?() }
-        if hadAssignment { onAssignmentsChanged?() }
+        if hadAssignment || wasOnSecondary { onAssignmentsChanged?() }
     }
 
     /// 임포트 무거운 I/O(zip 해제·동영상 복사/프리뷰 디코드) 전용 직렬 큐(A2) — 메인 스레드 정지 방지.
@@ -348,107 +444,79 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     static let importStorageFailure = NSLocalizedString("가져온 배경을 라이브러리에 저장하지 못했습니다.",
                                                         comment: "library storage write failed")
 
-    /// F582: 상위 폴더 가져오기도 zip/동영상과 같이 importQueue 를 거친다 — 후보 나열(디렉터리
-    /// 순회 I/O)은 백그라운드, 스토어 등록(importFolders, 저장 일괄화)은 메인 홉(스토어 변경
-    /// 메인 한정 규약 유지). 종전엔 호출 스레드=메인에서 전체 순회·파싱을 동기 실행해 UI 가 정지했다.
-    func importParent(_ url: URL) {
+    /// 임포트 큐에서 순회부터 최종 저장까지 맡는다. 다른 편집이 뒤따랐을 수 있으므로
+    /// 메인 큐에서는 완료 시점의 스냅샷 대신 스토어의 최신 항목을 읽는다.
+    private func runImport(emptyMessage: String,
+                           work: @escaping @Sendable (LibraryStore) throws -> (imported: Int, attempted: Int)) {
         let store = self.store
         beginImport()
-        // 백그라운드 블록은 self 를 캡처하지 않는다 — 순수 순회(scanImportableFolders)에 필요한 건
-        // store 참조와 url 뿐이고, 뷰모델 상태는 아래 메인 홉에서만 만진다. 종전에는 여기서
-        // `guard let self` 로 강한 참조를 잡아 두고 정작 쓰지는 않았다(캡처만 늘리는 코드였다).
         importQueue.async { [weak self] in
-            let folders = store.scanImportableFolders(in: url)
+            let result = Result { try work(store) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 defer { self.endImport() }
-                let imported: [LibraryEntry]
-                do { imported = try store.importFoldersPersisting(folders) }
-                catch { self.onNotify?(Self.importStorageFailure); return }
-                self.entries = store.entries
-                // 시도 수는 호출부가 이미 안다(후보 목록의 길이) — 이 경로는 스토어 시그니처를
-                // 바꿀 필요가 없다.
-                self.reportImport(
-                    imported: imported.count, attempted: folders.count,
-                    emptyMessage: NSLocalizedString("가져온 배경이 없습니다. 선택한 폴더에 유효한 project.json 이 있는지 확인하세요.",
-                                                    comment: "상위 폴더 가져오기 전량 실패"))
-            }
-        }
-    }
-
-    /// zip 가져오기(작업 4) — 해제(ditto, 무거움)는 백그라운드 큐에서, 스토어 등록
-    /// (importExtractedZip → entries 갱신)은 메인 홉에서 한다(스토어 변경 메인 한정 규약 유지).
-    func importZip(_ url: URL) {
-        let store = self.store
-        beginImport()
-        // 해제(ditto)는 인스턴스 상태를 건드리지 않는다 — 백그라운드 블록은 self 를 캡처하지 않는다.
-        importQueue.async { [weak self] in
-            let temp = store.extractZipToTemp(url)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else {
-                    if let temp { try? FileManager.default.removeItem(at: temp) }
-                    return
+                switch result {
+                case .success(let outcome):
+                    self.entries = store.entries
+                    self.reportImport(imported: outcome.imported, attempted: outcome.attempted, emptyMessage: emptyMessage)
+                case .failure(let error):
+                    self.onNotify?(error is LibraryStore.PersistenceError ? Self.importStorageFailure : emptyMessage)
                 }
-                defer { self.endImport() }
-                // zip 은 안에 배경이 몇 개인지 호출부가 알 수 없다 — 시도 수를 스토어가 함께 낸다.
-                let outcome: (imported: [LibraryEntry], attempted: Int)
-                do { outcome = try temp.map { try store.importExtractedZipPersisting($0) } ?? ([], 0) }
-                catch { self.onNotify?(Self.importStorageFailure); return }
-                self.entries = store.entries
-                self.reportImport(
-                    imported: outcome.imported.count, attempted: outcome.attempted,
-                    emptyMessage: NSLocalizedString("zip 에서 가져온 배경이 없습니다. project.json 이 포함돼 있는지 확인하세요.",
-                                                    comment: "zip 가져오기 전량 실패"))
             }
         }
     }
 
-    /// 확장자 기반 임포트 라우팅(zip/동영상/폴더) — NSOpenPanel·드래그앤드롭 결과 URL 하나를 적절한
+    func importParent(_ url: URL) {
+        let initial = store.entries
+        runImport(emptyMessage: NSLocalizedString("가져온 배경이 없습니다. 선택한 폴더에 유효한 project.json 이 있는지 확인하세요.",
+                                                  comment: "상위 폴더 가져오기 전량 실패")) { store in
+            let folders = store.scanImportableFolders(in: url)
+            return (try store.importFoldersPersisting(folders, keepingRemovalsSince: initial).count, folders.count)
+        }
+    }
+
+    func importZip(_ url: URL) {
+        runImport(emptyMessage: NSLocalizedString("zip 에서 가져온 배경이 없습니다. project.json 이 포함돼 있는지 확인하세요.",
+                                                  comment: "zip 가져오기 전량 실패")) { store in
+            guard let temp = store.extractZipToTemp(url) else { return (0, 0) }
+            let result = try store.importExtractedZipPersisting(temp)
+            return (result.imported.count, result.attempted)
+        }
+    }
+
+    /// 확장자 기반 임포트 라우팅(zip/동영상/이미지/폴더) — NSOpenPanel·드래그앤드롭 결과 URL 하나를 적절한
     /// store 임포트로 보낸다. WallpaperGridView(툴바·드롭)·NowPlayingBar(하단 가져오기)·AppDelegate
     /// (온보딩 "가져오기…", ImportPanel 경유)가 공유해 판정 로직이 여러 벌로 갈라지지 않게 한다.
     func routeImport(_ url: URL) {
-        if url.pathExtension.lowercased() == "zip" { importZip(url) }
+        if url.hasDirectoryPath { importParent(url) }
+        else if url.pathExtension.lowercased() == "zip" { importZip(url) }
         else if VideoImport.isVideoFile(url) { importVideoFile(url) }
-        else { importParent(url) }
+        else if ImageImport.isImageFile(url) {
+            let base = store.storageDirectory
+            let failure = String(format: NSLocalizedString("이미지를 가져오지 못했습니다. 파일 형식과 크기를 확인하세요. %@", comment: "이미지 임포트 실패"),
+                                 url.lastPathComponent)
+            importMedia(url, failure: failure) { ImageImport.prepare(from: $0, baseDirectory: base) }
+        } else { importParent(url) }
     }
 
-    /// 동영상 준비(복사+프리뷰 생성 — 무거운 I/O) 클로저. 백그라운드 큐에서 호출된다.
-    /// 테스트는 스텁을 주입해 실 복사/디코드·실 관리 디렉터리 쓰기를 생략한다.
-    /// 반환된 폴더는 이 임포트 전용으로 새로 만든 것이어야 한다 — 등록 실패 시 제거된다(F583).
-    /// `@Sendable`: 이 클로저는 `importQueue`(백그라운드)에서 호출된다 — 종전에는 그 사실이 타입에
-    /// 없었고, 게다가 **백그라운드에서 이 `var` 를 직접 읽고 있었다**(메인의 대입과 경합). 이제
-    /// 호출부가 큐에 들어가기 전 메인에서 값을 읽어 넘기고, 타입이 오프메인 호출을 명시한다.
-    var videoPrepare: @Sendable (URL) -> URL? = { VideoImport.prepare(from: $0) }
+    var videoPrepare: @Sendable (URL) -> URL?
 
-    /// 원시 mp4/mov 가져오기(작업 5) — prepare(복사+프리뷰 디코드, 무거움)는 백그라운드 큐에서,
-    /// 스토어 등록(importFolder → entries 갱신)은 메인 홉에서 한다(스토어 변경 메인 한정 규약 유지).
     func importVideoFile(_ url: URL) {
-        let store = self.store
-        // ★ 경합 수정: 종전엔 백그라운드 블록이 `self.videoPrepare` 를 그 자리에서 읽었다.
-        //   메인이 같은 프로퍼티에 대입하는 것과 동기화가 없었다 — 큐에 들어가기 전 메인에서 읽는다.
-        let prepare = self.videoPrepare
-        beginImport()
-        importQueue.async { [weak self] in
-            let folder = prepare(url)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else {
-                    if let folder { try? FileManager.default.removeItem(at: folder) }
-                    return
-                }
-                defer { self.endImport() }
-                let importFailure = String(format: NSLocalizedString("동영상 가져오기에 실패했습니다: %@",
-                                                                     comment: "동영상 임포트 실패"),
-                                           url.lastPathComponent)
-                guard let folder else { self.onNotify?(importFailure); return }
-                do { try store.importFolder(folder) }
-                catch {
-                    try? FileManager.default.removeItem(at: folder)
-                    self.onNotify?(error is LibraryStore.PersistenceError ? Self.importStorageFailure : importFailure)
-                    return
-                }
-                self.entries = store.entries
-                self.onNotify?(String(format: NSLocalizedString("배경 %lld개를 가져왔습니다.", comment: "임포트 완료"), 1))
+        let failure = String(format: NSLocalizedString("동영상 가져오기에 실패했습니다: %@", comment: "동영상 임포트 실패"),
+                             url.lastPathComponent)
+        importMedia(url, failure: failure, prepare: videoPrepare)
+    }
+
+    /// 준비 클로저의 반환 폴더는 이 작업 전용이다. 인덱스 저장에 실패하면 해당 폴더만 정리한다.
+    private func importMedia(_ url: URL, failure: String, prepare: @escaping @Sendable (URL) -> URL?) {
+        runImport(emptyMessage: failure) { store in
+            guard let folder = prepare(url) else { return (0, 1) }
+            do { try store.importFolder(folder) }
+            catch {
+                try? FileManager.default.removeItem(at: folder)
+                throw error
             }
+            return (1, 1)
         }
     }
 
@@ -466,7 +534,7 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     }
 
     func registerDownload(_ folderURL: URL, workshopItemID: String?, rating: Double? = nil) throws -> LibraryEntry {
-        guard Self.isUsableWorkshopFolder(folderURL) else { throw ProjectParseError.fileNotFound }
+        try validateWorkshopFolder(folderURL)
         let entry = try store.importFolder(folderURL, workshopItemID: workshopItemID, rating: rating)
         entries = store.entries
         return entry
@@ -474,14 +542,92 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
 
     func isUsableWorkshopEntry(_ entry: LibraryEntry) -> Bool {
         guard let folder = store.resolveFolderURL(for: entry) else { return false }
-        return Self.isUsableWorkshopFolder(folder)
+        return (try? validateWorkshopFolder(folder)) != nil
     }
 
-    private static func isUsableWorkshopFolder(_ folder: URL) -> Bool {
-        guard let project = try? ProjectJSONParser.parse(folderURL: folder) else { return false }
-        guard project.type == .video || project.type == .web else { return true }
-        guard let file = WallpaperPathSecurity.containedFileURL(project.fileName, root: folder) else { return false }
-        return (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    enum WorkshopInstallError: LocalizedError {
+        case dependency(String)
+        case unsupported(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .dependency(let id):
+                return String(format: NSLocalizedString("프리셋의 원본 배경 ‘%@’을 찾거나 열 수 없습니다. 원본을 먼저 설치한 뒤 다시 시도하세요.", comment: "워크샵 프리셋 원본 누락"), id)
+            case .unsupported(let type):
+                return String(format: NSLocalizedString("‘%@’ 형식은 Waple에서 재생할 수 없습니다.", comment: "워크샵 미지원 유형"), type)
+            }
+        }
+    }
+
+    private func validateWorkshopFolder(_ folder: URL) throws {
+        let parsed = try ProjectJSONParser.parse(folderURL: folder)
+        guard let project = resolvePreset(parsed, folder: folder) else {
+            throw WorkshopInstallError.dependency(parsed.dependency ?? parsed.title)
+        }
+        guard project.type.isSupportedInMVP else {
+            throw WorkshopInstallError.unsupported(project.type.storageString)
+        }
+        guard hasWorkshopSource(project) else {
+            if let dependency = parsed.dependency, parsed.type == .preset {
+                throw WorkshopInstallError.dependency(dependency)
+            }
+            throw ProjectParseError.fileNotFound
+        }
+    }
+
+    /// 영상의 코덱 지원은 준비 시점에 판정한다. 여기서는 설치 원본이 실제로 있는지 검사한다.
+    /// 매 타일 갱신마다 패키지 전체를 읽지 않도록 장면 원본 변경 시에만 목차와 문서를 다시 검증한다.
+    private func hasWorkshopSource(_ project: WallpaperProject) -> Bool {
+        let folder = project.folderURL
+        if project.type != .scene {
+            guard let file = WallpaperPathSecurity.containedFileURL(project.fileName, root: folder),
+                  let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isReadableKey, .fileSizeKey]),
+                  values.isRegularFile == true, values.isReadable == true, (values.fileSize ?? 0) > 0 else { return false }
+            guard project.type.isImage else { return true }
+            return cachedWorkshopSource(file, for: project) {
+                (try? StillImageRenderer.decode(project: project)) != nil
+            }
+        }
+        let source = ScenePackage.resolveMountSource(folderURL: folder, fileName: project.fileName,
+                                                    hasDependency: project.dependency != nil)
+        let file: URL
+        switch source {
+        case .package(let package):
+            file = package
+        case .directory:
+            let names = [project.fileName, "scene.json", "gifscene.json"].compactMap { $0 }
+            guard let url = names.lazy.compactMap({ WallpaperPathSecurity.containedFileURL($0, root: folder) })
+                .first(where: { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }),
+                  url.lastPathComponent.lowercased() != "project.json" else { return false }
+            file = url
+        }
+        return cachedWorkshopSource(file, for: project) {
+            switch source {
+            case .package:
+                let package = try? ScenePackage.parse(ScenePackage.readData(at: file, in: folder, mapped: true))
+                return package.flatMap { SceneDocument.sourceJSON(package: $0, sceneFileName: project.fileName) } != nil
+            case .directory:
+                let data = try? WallpaperPathSecurity.readRegularFile(file, in: folder, maximumBytes: 1 << 30, mapped: true)
+                return data.flatMap(AssetJSON.dictionary) != nil
+            }
+        }
+    }
+
+    /// Cache the verdict only. A tile refresh must not retain decoded images or package data.
+    private func cachedWorkshopSource(_ file: URL, for project: WallpaperProject, validate: () -> Bool) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              let size = attributes[.size] as? NSNumber, size.uint64Value > 0,
+              let modified = attributes[.modificationDate] as? Date,
+              FileManager.default.isReadableFile(atPath: file.path) else { return false }
+        let stamp = WorkshopSourceStamp(type: project.type, name: project.fileName,
+                                        inode: inode.uint64Value, size: size.uint64Value, modified: modified)
+        if let cached = workshopSources[file], cached.stamp == stamp { return cached.valid }
+        let valid = validate()
+        if workshopSources.count >= 256 { workshopSources.removeAll(keepingCapacity: true) }
+        workshopSources[file] = (stamp, valid)
+        return valid
     }
 
     /// 적용 요청의 세 상태를 그대로 돌려준다. 특히 `.pending`을 Bool 성공으로 접지 않는다 —
@@ -490,6 +636,10 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     func apply(_ entry: LibraryEntry,
                completion: @escaping (WallpaperApplyResolution) -> Void = { _ in })
         -> WallpaperApplyDisposition {
+        guard canApplyGlobal() else {
+            onNotify?(NSLocalizedString("배경을 적용할 화면이 없습니다. 디스플레이에서 화면 고정을 해제하세요.", comment: "모든 화면에 고정 배정"))
+            return .failed
+        }
         guard entries.contains(where: { $0.userStateID == entry.userStateID }),
               let folder = store.resolveFolderURL(for: entry) else {
             onNotify?(String(format: NSLocalizedString("‘%@’의 폴더를 찾을 수 없습니다. 다시 가져오세요.",
@@ -525,8 +675,12 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
 
     private func commitAppliedSelection(entryId: String) {
         guard entries.contains(where: { $0.id == entryId }) else { return }
-        store.select(entryId)
+        let saved = store.select(entryId)
         selectedId = entryId
+        if !saved {
+            onNotify?(NSLocalizedString("배경을 적용했지만 선택을 저장하지 못했습니다. 다시 실행하면 이전 선택이 복원됩니다.",
+                                        comment: "현재 적용과 다음 시작 선택이 다름"))
+        }
     }
 
     /// Finder에서 보기 등 파일시스템 접근용 폴더 URL(w5d-library). 해석 실패(북마크 stale·손상 등) → nil.
@@ -551,18 +705,20 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     /// 타일 수만큼 그걸 반복한다.
     func previewState(for entry: LibraryEntry) -> EntryPreviewState {
         guard let folder = store.resolveFolderURL(for: entry) else { return .missingFolder }
-        guard let preview = WallpaperPathSecurity.containedFileURL(entry.previewName, root: folder) else {
+        let file = entry.previewName ?? (WallpaperType.from(entry.typeRaw).isImage ? entry.fileName : nil)
+        guard let preview = WallpaperPathSecurity.containedFileURL(file, root: folder) else {
             return .noPreview
         }
         return .image(preview)
     }
 
     func isSupported(_ entry: LibraryEntry) -> Bool {
-        WallpaperType.from(entry.typeRaw).isSupportedInMVP
+        let type = WallpaperType.from(entry.typeRaw)
+        return (type == .preset ? playbackType(for: entry) : type).isSupportedInMVP
     }
 
     /// id(드래그앤드롭 등 문자열 페이로드로 전달된 경우) → 지원되는 실제 엔트리. 존재하지 않거나
-    /// 지원 예정 타입이면 nil(w5d-displays — 디스플레이 시트 레일 드래그 대상 검증에 사용).
+    /// 미지원 타입이면 nil(w5d-displays — 디스플레이 시트 레일 드래그 대상 검증에 사용).
     func supportedEntry(forId id: String) -> LibraryEntry? {
         guard let entry = entries.first(where: { $0.id == id }), isSupported(entry) else { return nil }
         return entry
@@ -596,23 +752,14 @@ final class LibraryViewModel: ObservableObject, @unchecked Sendable {
     func editableProperties(for entry: LibraryEntry) -> [WallpaperProperty] {
         guard let folder = store.resolveFolderURL(for: entry) else { return [] }
         let parsed = try? ProjectJSONParser.parse(folderURL: folder)
-        let resolved = parsed.flatMap { project in
-            PresetResolver.resolve(
-                project: project,
-                originalFolder: folder,
-                dependencyFolder: { dependency in
-                    guard let dependencyEntry = store.entries.first(where: { $0.id == dependency }) else { return nil }
-                    return store.resolveFolderURL(for: dependencyEntry)
-                },
-                parse: { try? ProjectJSONParser.parse(folderURL: $0) }
-            )
-        }
+        let resolved = parsed.flatMap { resolvePreset($0, folder: folder) }
         let propertyRoot = resolved?.folderURL ?? folder
         guard let props = try? WallpaperProperties.parse(folderURL: propertyRoot) else { return [] }
         let overrides = UserPropertyStore.overrides(
             id: entry.userStateID,
             presetOverrides: resolved?.presetOverrides ?? [:],
-            presetResourceRoot: resolved?.presetFolderURL
+            presetResourceRoot: resolved?.presetFolderURL,
+            presetResourceRoots: resolved?.presetResourceRoots ?? [:]
         )
         return WallpaperProperties.applying(overrides: overrides, to: props)
     }

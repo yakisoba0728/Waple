@@ -99,7 +99,7 @@ struct OnboardingView: View {
     @ViewBuilder
     private var checklist: some View {
         row(done: model.hasContent, title: Text("배경 추가"),
-            detail: Text("배경 폴더나 zip 을 창에 끌어다 놓거나, 창작마당 탭에서 내려받으세요.")) {
+            detail: Text("배경 폴더, ZIP, 동영상 또는 이미지를 창에 끌어다 놓거나 창작마당에서 내려받으세요.")) {
             Button("가져오기…") { model.importContent() }
                 .buttonStyle(.borderedProminent)
         }
@@ -109,11 +109,7 @@ struct OnboardingView: View {
             Button("폴더 선택…") { model.chooseBaseAssets() }
         }
 
-        // F089: 원시 mkv/webm 파일 "가져오기" 경로는 ffmpeg 유무와 무관하게 존재하지 않는다
-        // (VideoImport.isVideoFile 은 mp4/mov/m4v 만 인식) — ffmpeg 의 실제 역할은 폴더/zip 으로
-        // 들여온 WE 배경 패키지 *안*의 비-네이티브 동영상 컨테이너를 재생 가능하게 변환하는 것
-        // 뿐이다. 설정 창 문구(SettingsPresentation.ffmpegStatus)와 표현을 통일해 온보딩만 다른
-        // 기대를 심지 않게 한다.
+        // 등록은 ffmpeg 유무와 무관하다. WebM은 변환기가 없으면 웹 재생을 시도한다.
         row(done: model.ffmpegAvailable, title: Text("ffmpeg (선택)"),
             detail: ffmpegDetail) { EmptyView() }
     }
@@ -123,7 +119,7 @@ struct OnboardingView: View {
     private var ffmpegDetail: Text {
         model.ffmpegAvailable
             ? Text("사용 가능 — 동영상 변환 준비됨.")
-            : Text("배경 패키지 안 mkv/webm 동영상 변환에 필요합니다 — brew install ffmpeg")
+            : Text("MKV·AVI·WebM도 가져올 수 있습니다. MKV·AVI 재생에는 ffmpeg가 필요합니다. 없으면 WebM은 웹 재생을 시도합니다. (brew install ffmpeg)")
     }
 
     /// ## 파라미터가 `String` 이 아니라 `Text` 인 이유 — 죽은 키 3건의 원인이었다

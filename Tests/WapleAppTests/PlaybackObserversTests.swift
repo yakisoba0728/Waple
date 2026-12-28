@@ -53,6 +53,17 @@ final class PlaybackObserversTests: XCTestCase {
                                                            weArePlayingAudio: false))
     }
 
+    func testSimultaneousOtherAppAudioOverridesFallbackSubtractionOnlyWithEvidence() {
+        XCTAssertTrue(SystemAudioObserver.isOtherAppPlaying(deviceRunningSomewhere: true,
+            weArePlayingAudio: true, otherProcessOutput: { true }))
+        XCTAssertFalse(SystemAudioObserver.isOtherAppPlaying(deviceRunningSomewhere: true,
+            weArePlayingAudio: false, otherProcessOutput: { false }))
+        XCTAssertFalse(SystemAudioObserver.isOtherAppPlaying(deviceRunningSomewhere: true,
+            weArePlayingAudio: true, otherProcessOutput: { nil }))
+        XCTAssertFalse(SystemAudioObserver.isOtherAppPlaying(deviceRunningSomewhere: false,
+            weArePlayingAudio: false, otherProcessOutput: { XCTFail("Silent device needs no process lookup"); return true }))
+    }
+
     func testSilentDeviceIsNeverOtherAppPlaying() {
         XCTAssertFalse(SystemAudioObserver.isOtherAppPlaying(deviceRunningSomewhere: false,
                                                             weArePlayingAudio: false))

@@ -32,12 +32,11 @@
 "Finder에서 보기" = "Show in Finder";
 "Keychain 의 Steam Web API 키를 지우고 다시 입력" = "Remove the Steam Web API key from the Keychain and enter it again";
 "Steam Web API 키가 필요합니다" = "A Steam Web API key is required";
-"Steam Web API 키가 필요합니다." = "A Steam Web API key is required.";
 "Steam 요청이 너무 잦습니다(HTTP 429). 잠시 후 다시 시도하세요." = "Too many requests to Steam (HTTP 429). Try again in a moment.";
 "Wallpaper Engine 기본 에셋(assets) 폴더를 선택하세요. 패키지에 없는 공유 텍스처를 여기서 불러옵니다." = "Choose your Wallpaper Engine `assets` folder. Shared textures that are missing from a package are loaded from there.";
 "Wallpaper Engine 기본값으로 되돌리기" = "Restore Wallpaper Engine defaults";
-"Wallpaper Engine 폴더·zip·동영상 가져오기" = "Import a Wallpaper Engine folder, zip or video";
-"Wallpaper Engine 폴더·zip·동영상을 드래그하거나 가져오세요" = "Drag in a Wallpaper Engine folder, zip or video — or use Import";
+"Wallpaper Engine 폴더·ZIP·동영상·이미지 가져오기" = "Import a Wallpaper Engine folder, ZIP, video, or image";
+"Wallpaper Engine 폴더·ZIP·동영상·이미지를 드래그하거나 가져오세요" = "Drag in a Wallpaper Engine folder, ZIP, video, or image, or use Import";
 "Waple 설정" = "Waple Settings";
 "Waple 시작하기" = "Get started with Waple";
 "Waple 열기" = "Open Waple";
@@ -114,13 +113,13 @@
 "모든 화면 일시정지" = "Pause every display";
 "목록 제거" = "Remove from list";
 "목록 추가" = "Add to list";
-"미설치 — mkv/webm 동영상 변환에 필요합니다 (brew install ffmpeg)" = "Not installed — needed to convert mkv/webm videos (brew install ffmpeg)";
+"미설치 — MKV·AVI·WebM 변환에 사용합니다 (brew install ffmpeg)" = "Not installed — used to convert MKV, AVI, and WebM videos (brew install ffmpeg)";
 "미완료" = "Not done";
 "바탕화면 반영" = "Mirror to desktop";
 "배경 재생" = "Play wallpaper";
 "배경 추가" = "Add wallpaper";
-"배경 패키지 안 mkv/webm 동영상 변환에 필요합니다 — brew install ffmpeg" = "Needed to convert mkv/webm videos inside wallpaper packages — brew install ffmpeg";
-"배경 폴더나 zip 을 창에 끌어다 놓거나, 창작마당 탭에서 내려받으세요." = "Drag a wallpaper folder or zip into the window, or download one from the Workshop.";
+"MKV·AVI·WebM도 가져올 수 있습니다. MKV·AVI 재생에는 ffmpeg가 필요합니다. 없으면 WebM은 웹 재생을 시도합니다. (brew install ffmpeg)" = "You can import MKV, AVI, and WebM files. Playing MKV and AVI requires ffmpeg. Without it, Waple tries WebKit for WebM. (brew install ffmpeg)";
+"배경 폴더, ZIP, 동영상 또는 이미지를 창에 끌어다 놓거나 창작마당에서 내려받으세요." = "Drag a folder, ZIP, video, or image into the window, or download a wallpaper from the Workshop.";
 "배경으로 적용" = "Set as wallpaper";
 "배경을 바탕화면에도 자동 반영" = "Also mirror the wallpaper to the desktop automatically";
 "배경을 선택하세요" = "Select a wallpaper";
@@ -131,7 +130,6 @@
 "복사" = "Copy";
 "불러오는 중" = "Loading";
 "붙여넣기" = "Paste";
-"비디오" = "video";
 "사용 가능 — 동영상 변환 준비됨." = "Available — ready to convert videos.";
 "사용 안 함" = "Off";
 "사이드바" = "Sidebar";
@@ -154,7 +152,6 @@
 "씬" = "Scenes";
 "아래를 확인하면 바로 배경을 즐길 수 있어요. 모두 나중에 설정에서 바꿀 수 있습니다." = "Check the items below and you are ready to go. You can change all of them later in Settings.";
 "아래에서 배경을 클릭하거나 박스로 드래그하면 바로 적용됩니다" = "Click a wallpaper below, or drag one into the box, to apply it right away";
-"알 수 없는 오류" = "Unknown error";
 "앱 번들에 Waple.saver 가 없습니다 — scripts/package-app.sh 로 패키징한 앱에서 실행하세요." = "The app bundle does not contain Waple.saver — run a build packaged with scripts/package-app.sh.";
 "없음" = "None";
 "에셋·도구" = "Assets and tools";
@@ -217,7 +214,7 @@
 "즐겨찾기 해제" = "Remove from favorites";
 "지금 바탕화면으로 한 번 굽기" = "Set as desktop picture now";
 "지우기" = "Clear";
-"지원 예정" = "Coming soon";
+"미지원" = "Unsupported";
 "창이 뜨면 즉시" = "As soon as a window appears";
 "창작마당" = "Workshop";
 "창작마당 열기" = "Open the Workshop";
@@ -268,8 +265,8 @@
  * 종류를 바꾸면 런타임에 잘못된 값이 찍히거나 크래시한다. 순서를 바꿔야 하면
  * %1$@ 처럼 위치 지정자를 쓴다(아래 임포트 부분 실패 문구가 실제 사례다). */
 "%@ (현재: %@)" = "%@ (current: %@)";
-"%@ · 지원 예정" = "%@ · coming soon";
-"%@ — 지원 예정" = "%@ — coming soon";
+"%@ · 미지원" = "%@ · unsupported";
+"%@ — 미지원" = "%@ — unsupported";
 "%@ 할당 해제" = "Unassign %@";
 "%@, 유형 %@" = "%@, type %@";
 "%lld개 중 %lld개만 가져왔습니다. 나머지는 project.json 이 없거나 읽을 수 없습니다." = "Imported %2$lld of %1$lld. The rest have no project.json, or it could not be read.";
@@ -304,7 +301,12 @@
 "적용 실패: %@" = "Could not apply: %@";
 "지원하지 않는 타입입니다: %@" = "Unsupported type: %@";
 "평점 %.1f/5" = "Rated %.1f/5";
-"화면보호기 설치 실패: %@" = "Could not install the screen saver: %@";
+"화면보호기 변경 실패: %@" = "Could not change the screen saver: %@";
+"기존 화면보호기 설정을 읽을 수 없습니다." = "Could not read the current screen saver settings.";
+"기존 화면보호기를 백업할 수 없어 변경하지 않았습니다." = "The screen saver is unchanged because the previous selection could not be backed up.";
+"시스템 화면보호기 선택을 저장하지 못했습니다. 다시 시도하세요." = "Could not save the system screen saver selection. Try again.";
+"기존 화면보호기 백업을 정리하지 못했습니다." = "Could not remove the previous screen saver backup.";
+"화면보호기 재생 설정을 저장하지 못했습니다." = "Could not save the screen saver playback settings.";
 
 "저장된 API 키를 지울까요?" = "Delete the saved API key?";
 "키 삭제" = "Delete key";
@@ -313,7 +315,7 @@
 "‘%@’ 은(는) 받았지만 라이브러리에 넣지 못했습니다. project.json 또는 재생 파일을 읽을 수 없습니다." = "‘%@’ was downloaded but could not be added to the library. The project.json or playback file could not be read.";
 
 /* 2026-11-05 current feature completion */
-"Wallpaper Engine 폴더·상위 폴더·.zip·동영상을 선택하세요." = "Choose a Wallpaper Engine folder, parent folder, .zip, or video.";
+"Wallpaper Engine 폴더, 상위 폴더, ZIP, 동영상 또는 이미지를 선택하세요." = "Choose a Wallpaper Engine folder, parent folder, ZIP, video, or image.";
 "‘중지’ 는 배경의 자원을 해제하고 조건이 풀리면 다시 불러옵니다. 메모리 압박은 macOS의 시스템 경고를 따릅니다. ‘음소거’ 는 배경 자체의 소리만 끕니다(웹 배경이 Web Audio 로 직접 합성하는 소리는 제외)." = "Stop releases wallpaper resources and reloads them when the condition clears. Memory pressure follows macOS system warnings. Mute silences wallpaper audio, excluding audio synthesized directly with Web Audio.";
 "간격마다" = "At intervals";
 "다운로드 취소" = "Cancel download";
@@ -356,14 +358,14 @@
 "전환 방식" = "Schedule";
 "첫 배경을 인트로로 한 번 재생" = "Play the first wallpaper once as an intro";
 "화면 재생목록" = "Display playlist";
-"동영상 소리 출력" = "Video audio output";
+"배경 소리 출력" = "Wallpaper audio output";
 "디스플레이 배치" = "Display layout";
 "모든 화면에 같은 배경 복제" = "Clone one wallpaper on all displays";
 "무작위 전환에 포함할 효과" = "Effects included in random transitions";
 "배경 전환" = "Wallpaper transitions";
 "알림을 허용하려면 패키징된 앱의 시스템 알림 설정을 확인하세요." = "To allow notifications, check the packaged app’s notification settings in System Settings.";
 "요일별 재생은 앞의 일곱 항목을 사용합니다." = "Weekly playback uses the first seven items.";
-"이 화면에서 동영상 소리 재생" = "Play video audio on this display";
+"이 화면에서 배경 소리 재생" = "Play wallpaper audio on this display";
 "재생목록 전환 효과" = "Playlist transition effect";
 "전환 시간: %lld밀리초" = "Transition duration: %lld ms";
 "직접 선택 전환 시간: %lld밀리초" = "Manual transition duration: %lld ms";
@@ -376,3 +378,36 @@
 "이 배경과 배경이 불러온 웹 스크립트에 소리 스펙트럼과 재생 중인 미디어 정보를 공유합니다." = "Shares audio spectrum data and Now Playing information with this wallpaper and scripts it loads.";
 "이 배경의 씬 스크립트 허용" = "Allow This Wallpaper’s Scene Scripts";
 "신뢰하는 배경에만 허용하세요. 느리거나 멈춘 스크립트는 Waple을 멈추게 할 수 있습니다." = "Allow only for wallpapers you trust. A slow or stalled script can make Waple unresponsive.";
+
+"변경 내용을 저장하지 못했습니다. 저장 공간과 쓰기 권한을 확인하세요. (%@)" = "Could not save changes. Check storage space and write permissions. (%@)";
+"배경을 적용했지만 선택을 저장하지 못했습니다. 다시 실행하면 이전 선택이 복원됩니다." = "The wallpaper was applied, but the selection could not be saved. The previous selection will return after restart.";
+"가림 설정은 다른 창이 화면을 덮은 비율을 기준으로 합니다. 이 옵션을 꺼도 macOS가 배경 창을 숨기면 렌더링이 멈출 수 있습니다." = "This setting uses the area covered by other windows. Even when it is off, rendering may pause when macOS hides the wallpaper window.";
+"화면 잠금이나 사용자 전환 중 일시정지" = "Pause when the screen is locked or the user switches accounts";
+"같은 로그인 세션의 앱에서 재생 제어 허용" = "Allow apps in this login session to control playback";
+"다른 앱에서 일시정지, 중지, 음소거를 요청할 수 있습니다. 이 옵션을 끄면 외부 요청을 모두 해제합니다." = "Other apps can request pause, stop, or mute. Turning this off clears all external requests.";
+"배경을 적용할 화면이 없습니다. 디스플레이에서 화면 고정을 해제하세요." = "No display is available. Unpin a wallpaper in Displays to apply this one.";
+
+"프리셋의 원본 배경 ‘%@’을 찾거나 열 수 없습니다. 원본을 먼저 설치한 뒤 다시 시도하세요." = "The preset’s base wallpaper ‘%@’ is missing or unreadable. Install it first, then try again.";
+"‘%@’ 형식은 Waple에서 재생할 수 없습니다." = "Waple cannot play wallpapers of type ‘%@’.";
+"이미지" = "Image";
+"이미지를 가져오지 못했습니다. 파일 형식과 크기를 확인하세요. %@" = "Could not import the image. Check its format and dimensions. %@";
+"로그인할 때만" = "At login only";
+"macOS 로그인 항목으로 Waple이 시작될 때 한 번 전환합니다. 설정에서 로그인 시 자동 시작을 켜세요." = "Changes the wallpaper once when macOS opens Waple as a login item. Enable Launch at Login in Settings.";
+"배경 프리셋" = "Wallpaper preset";
+"원본 사용" = "Original";
+"사용할 수 없는 프리셋" = "Unavailable preset";
+"색 조정" = "Adjust colors";
+"밝기" = "Brightness";
+"대비" = "Contrast";
+"채도" = "Saturation";
+"색조" = "Hue";
+"색상표 (3D LUT)" = "Color lookup table (3D LUT)";
+"사용할 수 없는 색상표" = "Unavailable lookup table";
+"색상표 강도" = "LUT intensity";
+"색 보정 초기화" = "Reset color grading";
+"장면 색 보정" = "Scene color grading";
+"모든 장면에 적용합니다. 색상표는 각 장면이나 공유 에셋의 materials/lut 폴더에 있는 3D TEX 파일을 사용합니다." = "Applies to all scenes. Lookup tables use 3D TEX files in the materials/lut folder of the scene or shared assets.";
+"원본을 확인하거나 변경할 수 없는 화면은 바탕화면 동기화에서 건너뛰었습니다." = "Skipped displays where the original wallpaper could not be verified or changed.";
+"화면보호기에 정지 이미지 허용" = "Allow still images in the screen saver";
+"재생 가능한 동영상이 없으면 이미지·장면·웹의 한 프레임을 저장해 표시합니다. 웹에 보이는 개인 정보도 포함될 수 있습니다." = "When no playable video is available, the screen saver saves and displays a frame from the image, scene or web page. It may include private information visible on the page.";
+"화면보호기용 정지 이미지를 만들 수 없습니다." = "Could not create a still image for the screen saver.";

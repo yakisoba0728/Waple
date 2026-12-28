@@ -2,7 +2,8 @@ import Combine
 import XCTest
 @testable import Waple
 import WapleCore
-import WapleLibrary
+@testable import WapleLibrary
+import WapleRender
 
 /// LibraryViewModel(Waple 내부 타입) 핵심 로직 검증 — 재생목록 토글 + 모니터 할당 표시.
 /// SwiftUI 뷰는 제외. 스토어는 임시 디렉터리로 실제 생성한다.
@@ -32,6 +33,69 @@ final class LibraryViewModelTests: XCTestCase {
                          monitors: MonitorAssignmentStore(baseDirectory: dir),
                          favorites: FavoritesStore(baseDirectory: dir),
                          folders: FolderStore(baseDirectory: dir))
+    }
+
+    func testFailedSelectionWriteKeepsPreviousDiskIdentityAndWarnsAboutTemporaryPlayback() throws {
+        let dir = tempDir()
+        let source = tempDir()
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let store = LibraryStore(baseDirectory: dir)
+        try #"{"type":"scene","title":"new"}"#.write(to: source.appendingPathComponent("project.json"),
+                                                       atomically: true, encoding: .utf8)
+        let project = try store.importFolder(source)
+        let vm = LibraryViewModel(store: store, playlist: PlaylistStore(baseDirectory: dir),
+                                  monitors: MonitorAssignmentStore(baseDirectory: dir),
+                                  favorites: FavoritesStore(baseDirectory: dir), folders: FolderStore(baseDirectory: dir))
+        vm.onApply = { _, _, _ in .applied }
+        var messages: [String] = []
+        vm.onNotify = { messages.append($0) }
+        let original = dir.appendingPathExtension("held")
+        try FileManager.default.moveItem(at: dir, to: original)
+        defer { try? FileManager.default.removeItem(at: original) }
+        XCTAssertEqual(vm.apply(project), .applied)
+        XCTAssertEqual(vm.selectedId, project.id, "The screen really changed")
+        XCTAssertNil(store.selectedId, "A failed write cannot become a saved preference")
+        XCTAssertEqual(messages.count, 1)
+        try FileManager.default.moveItem(at: original, to: dir)
+        XCTAssertNil(LibraryStore(baseDirectory: dir).selectedId)
+        XCTAssertEqual(vm.apply(project), .applied)
+        XCTAssertEqual(LibraryStore(baseDirectory: dir).selectedId, project.id)
+    }
+
+    func testFailedMetadataWritesDoNotPublishEditsOrRemount() throws {
+        let dir = tempDir()
+        let vm = makeVM(dir: dir)
+        let item = entry(id: "a", title: "A")
+        var messages: [String] = []
+        vm.onNotify = { messages.append($0) }
+        var remounts = 0
+        vm.onAssignmentsChanged = { remounts += 1 }
+        try FileManager.default.removeItem(at: dir)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        vm.toggleFavorite(item)
+        vm.moveToFolder(item, folder: "Kitchen")
+        vm.togglePlaylist(item)
+        vm.assign(item, toScreen: "left")
+        XCTAssertFalse(vm.isFavorite(item))
+        XCTAssertNil(vm.folders.folderName(of: item.id))
+        XCTAssertFalse(vm.isInPlaylist(item))
+        XCTAssertNil(vm.monitors.assignment(for: "left"))
+        XCTAssertEqual(remounts, 0)
+        XCTAssertEqual(messages.count, 4)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        vm.toggleFavorite(item)
+        vm.moveToFolder(item, folder: "Kitchen")
+        vm.togglePlaylist(item)
+        vm.assign(item, toScreen: "left")
+        let reloaded = makeVM(dir: dir)
+        XCTAssertTrue(reloaded.isFavorite(item))
+        XCTAssertEqual(reloaded.folders.folderName(of: item.id), "Kitchen")
+        XCTAssertTrue(reloaded.isInPlaylist(item))
+        XCTAssertEqual(reloaded.monitors.assignment(for: "left"), "a")
+        XCTAssertEqual(remounts, 1)
     }
 
     // MARK: - 재생목록 토글
@@ -446,4 +510,197 @@ final class LibraryViewModelTests: XCTestCase {
         _ = waitForNotice(vm) {}
         XCTAssertFalse(vm.isImporting)
     }
+
+    func testFolderArchiveAndRawMediaWriteIndexesOffMainAndPublishOnMain() throws {
+        let dir = tempDir(), assets = tempDir()
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: assets)
+        }
+        func project(_ name: String) throws -> URL {
+            let folder = assets.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(#"{"type":"video","file":"a.mp4"}"#.utf8).write(to: folder.appendingPathComponent("project.json"))
+            return folder
+        }
+        let folder = try project("folder")
+        let archive = try project("archive")
+        let video = try project("prepared")
+        let zip = assets.appendingPathComponent("archive.zip")
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-c", "-k", "--keepParent", archive.path, zip.path]
+        try ditto.run()
+        ditto.waitUntilExit()
+        XCTAssertEqual(ditto.terminationStatus, 0)
+        let writes = expectation(description: "Three index writes")
+        writes.expectedFulfillmentCount = 3
+        let store = LibraryStore(baseDirectory: dir, stageIndex: { data, destination in
+            XCTAssertFalse(Thread.isMainThread)
+            try data.write(to: destination, options: .atomic)
+            writes.fulfill()
+        })
+        let vm = LibraryViewModel(store: store, playlist: PlaylistStore(baseDirectory: dir),
+                                 monitors: MonitorAssignmentStore(baseDirectory: dir),
+                                 favorites: FavoritesStore(baseDirectory: dir), folders: FolderStore(baseDirectory: dir))
+        let published = expectation(description: "Three user notifications")
+        published.expectedFulfillmentCount = 3
+        vm.onNotify = { _ in
+            XCTAssertTrue(Thread.isMainThread)
+            published.fulfill()
+        }
+        vm.videoPrepare = { _ in video }
+        let observation = vm.$entries.dropFirst().sink { _ in XCTAssertTrue(Thread.isMainThread) }
+        defer { withExtendedLifetime(observation) {} }
+        vm.importParent(folder)
+        vm.importZip(zip)
+        vm.importVideoFile(assets.appendingPathComponent("source.mp4"))
+        XCTAssertTrue(vm.isImporting)
+        wait(for: [writes, published], timeout: 15)
+        XCTAssertFalse(vm.isImporting)
+        XCTAssertEqual(vm.entries.map(\.id), ["folder", "archive", "prepared"])
+        XCTAssertEqual(LibraryStore(baseDirectory: dir).entries, vm.entries)
+    }
+
+    /// 대량 등록에서도 저장 중에 메인 큐가 스토어를 읽을 수 있어야 한다.
+    /// 완료 시간 상한으로 속도를 재지 않고 실제 쓰기 도중에 메인 큐의 응답을 기다린다.
+    func testImportingFourHundredFoldersKeepsMainQueueResponsiveAndCommitsOneIndex() throws {
+        let dir = tempDir()
+        let parent = try seedParent(valid: 400, invalid: 0)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: parent)
+        }
+        let responded = DispatchSemaphore(value: 0)
+        let ready = expectation(description: "UI served while staging")
+        let stage = expectation(description: "Only one index write")
+        let store = LibraryStore(baseDirectory: dir, stageIndex: { data, destination in
+            XCTAssertFalse(Thread.isMainThread)
+            stage.fulfill()
+            DispatchQueue.main.async { ready.fulfill() }
+            XCTAssertEqual(responded.wait(timeout: .now() + 10), .success)
+            try data.write(to: destination, options: .withoutOverwriting)
+        })
+        let vm = LibraryViewModel(store: store, playlist: PlaylistStore(baseDirectory: dir),
+                                  monitors: MonitorAssignmentStore(baseDirectory: dir),
+                                  favorites: FavoritesStore(baseDirectory: dir), folders: FolderStore(baseDirectory: dir))
+        let notice = expectation(description: "Single final publication")
+        vm.onNotify = { message in
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual(message, "배경 400개를 가져왔습니다.")
+            notice.fulfill()
+        }
+        vm.routeImport(parent)
+        wait(for: [stage, ready], timeout: 15)
+        XCTAssertTrue(vm.isImporting)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertTrue(vm.entries.isEmpty)
+        responded.signal()
+        wait(for: [notice], timeout: 15)
+        XCTAssertEqual(store.saveCount, 1)
+        XCTAssertFalse(vm.isImporting)
+        XCTAssertEqual(Set(vm.entries.map(\.id)), Set((0..<400).map { "ok\($0)" }))
+        XCTAssertEqual(vm.entries, LibraryStore(baseDirectory: dir).entries)
+    }
+
+    private func assertFolderTypes(_ parent: URL, expected: [String: WallpaperType]) throws {
+        let storage = tempDir()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let vm = makeVM(dir: storage)
+        _ = waitForNotice(vm) { vm.importParent(parent) }
+        let restored = makeVM(dir: storage)
+        XCTAssertEqual(restored.entries.count, expected.count)
+        var examined = Set<String>()
+        for entry in restored.entries {
+            let folder = try XCTUnwrap(restored.folderURL(for: entry))
+            let name = folder.lastPathComponent
+            let expectedType = try XCTUnwrap(expected[name], name)
+            XCTAssertEqual(restored.playbackType(for: entry), expectedType, name)
+            XCTAssertEqual(restored.isSupported(entry), expectedType != .application, name)
+            XCTAssertEqual(restored.isUsableWorkshopEntry(entry), expectedType != .application, name)
+            if expectedType == .application {
+                XCTAssertThrowsError(try restored.registerDownload(folder, workshopItemID: "unsupported")) { error in
+                    guard case LibraryViewModel.WorkshopInstallError.unsupported("application") = error else {
+                        return XCTFail("\(name) failed for a different reason: \(error)")
+                    }
+                }
+            }
+            XCTAssertTrue(examined.insert(name).inserted)
+        }
+        XCTAssertEqual(examined, Set(expected.keys))
+    }
+
+    func testTypeOmittedFromMetadataUsesTheDeclaredSourceAcrossImportAndInstallChecks() throws {
+        let root = tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["custom.json", "page.html", "unplayable.exe"] {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(["file": name]).write(to: folder.appendingPathComponent("project.json"))
+            try Data(#"{"objects":[]}"#.utf8).write(to: folder.appendingPathComponent(name))
+        }
+        try assertFolderTypes(root, expected: ["custom.json": .scene, "page.html": .web, "unplayable.exe": .application])
+    }
+
+    /// 기본 배포 프로젝트 19개의 명단을 직접 명시한다. 폴더가 빠진 경우 분모를 줄이지 않는다.
+    /// 앱·플러그인·스크립트·Windows 실행 파일은 시작하지 않고 등록, 재로드와 소스 검증만 한다.
+    func testDefaultDistributionProjectsSurviveLibraryReloadAndWorkshopValidation() throws {
+        let env = ProcessInfo.processInfo.environment
+        let parent = env["WAPLE_DEFAULT_PROJECTS"].map { URL(fileURLWithPath: $0) }
+            ?? env["WAPLE_BASE_ASSETS"].map {
+                URL(fileURLWithPath: $0).deletingLastPathComponent().appendingPathComponent("projects/defaultprojects")
+            }
+        guard let parent, env["WAPLE_DEFAULT_PROJECTS"] != nil || FileManager.default.fileExists(atPath: parent.path)
+        else { throw XCTSkip("Set WAPLE_DEFAULT_PROJECTS to the Wallpaper Engine defaultprojects folder") }
+        let scenes = ["arsenal", "audiophile", "beach", "deep_space", "demon_core", "dino_run", "dna_fragment",
+                      "eagleflag", "fantasticcar", "neon_sunset", "razer_bedroom", "razer_vortex", "retro", "ricepod",
+                      "shimmering_particles", "techno"]
+        var expected = Dictionary(uniqueKeysWithValues: scenes.map { ($0, WallpaperType.scene) })
+        expected["corsair_collection"] = .web
+        expected["corsair_o_tron"] = .web
+        expected["sheep"] = .application
+        try assertFolderTypes(parent, expected: expected)
+    }
+
+    /// 번들 프로젝트에는 같은 이름의 preview 폴더가 수십 개 있다. 상대 경로를
+    /// 임의로 바꾸지 않고 앱의 실제 북마크, 중복 ID 분리, 역순 재등록과 설치 판정을 검사한다.
+    func testBundledPreviewScenesKeepTheirDistinctInstallationIdentityWhenReimportedInReverse() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/WapleRender/Resources/WEAssets", isDirectory: true)
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles))
+        let folders = enumerator.compactMap { element -> URL? in
+            guard let url = element as? URL, url.lastPathComponent == "project.json" else { return nil }
+            return url.deletingLastPathComponent().resolvingSymlinksInPath()
+        }.sorted { $0.path < $1.path }
+        XCTAssertGreaterThanOrEqual(folders.count, 170)
+        XCTAssertLessThan(Set(folders.map(\.lastPathComponent)).count, folders.count)
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(baseDirectory: dir)
+        let first = try store.importFoldersPersisting(folders)
+        XCTAssertEqual(first.count, folders.count)
+        XCTAssertEqual(Set(first.map(\.id)).count, folders.count)
+        XCTAssertEqual(Set(first.map(\.userStateID)).count, folders.count)
+        XCTAssertEqual(store.saveCount, 1)
+        var installed: [URL: LibraryEntry] = [:]
+        for entry in first {
+            let folder = try XCTUnwrap(store.resolveFolderURL(for: entry)).resolvingSymlinksInPath()
+            XCTAssertNil(installed.updateValue(entry, forKey: folder))
+        }
+        XCTAssertEqual(Set(installed.keys), Set(folders))
+        _ = try store.importFoldersPersisting(Array(folders.reversed()))
+        let vm = makeVM(dir: dir)
+        XCTAssertEqual(vm.entries.count, folders.count)
+        for entry in vm.entries {
+            let folder = try XCTUnwrap(vm.folderURL(for: entry)).resolvingSymlinksInPath()
+            let previous = try XCTUnwrap(installed[folder])
+            XCTAssertEqual(entry.id, previous.id, folder.path)
+            XCTAssertEqual(entry.userStateID, previous.userStateID, folder.path)
+            XCTAssertEqual(vm.playbackType(for: entry), .scene, folder.path)
+            XCTAssertTrue(vm.isUsableWorkshopEntry(entry), folder.path)
+        }
+    }
+
 }

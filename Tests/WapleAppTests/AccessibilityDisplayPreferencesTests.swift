@@ -5,21 +5,28 @@ import Observation
 
 @MainActor
 final class AccessibilityDisplayPreferencesTests: XCTestCase {
+    private final class ObservationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func invalidate() { lock.withLock { value = true } }
+        var invalidated: Bool { lock.withLock { value } }
+    }
+
     func testWorkspaceNotificationInvalidatesObservedSnapshotImmediately() {
         let center = NotificationCenter()
         var next = AccessibilityDisplayPreferences.Snapshot(reduceMotion: false, reduceTransparency: false,
                                                             differentiateWithoutColor: false, increaseContrast: false)
         let preferences = AccessibilityDisplayPreferences(center: center, read: { next })
-        var invalidated = false
+        let flag = ObservationFlag()
         withObservationTracking {
             _ = preferences.snapshot.reduceMotion
         } onChange: {
-            invalidated = true
+            flag.invalidate()
         }
         next.reduceMotion = true
         next.reduceTransparency = true
         center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
-        XCTAssertTrue(invalidated)
+        XCTAssertTrue(flag.invalidated)
         XCTAssertTrue(preferences.snapshot.reduceMotion)
         XCTAssertTrue(preferences.snapshot.reduceTransparency)
     }
@@ -29,9 +36,9 @@ final class AccessibilityDisplayPreferencesTests: XCTestCase {
         let snapshot = AccessibilityDisplayPreferences.Snapshot(reduceMotion: true, reduceTransparency: true,
                                                                 differentiateWithoutColor: true, increaseContrast: true)
         let preferences = AccessibilityDisplayPreferences(center: center, read: { snapshot })
-        var invalidated = false
-        withObservationTracking { _ = preferences.snapshot } onChange: { invalidated = true }
+        let flag = ObservationFlag()
+        withObservationTracking { _ = preferences.snapshot } onChange: { flag.invalidate() }
         center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
-        XCTAssertFalse(invalidated)
+        XCTAssertFalse(flag.invalidated)
     }
 }

@@ -202,4 +202,120 @@ final class AuditWorkshopFeatureGapTests: XCTestCase {
         XCTAssertTrue(task.isCancelled)
     }
 
+
+    private func scenePackage(_ name: String, json: String = "{}") -> Data {
+        var data = Data()
+        func appendLength(_ value: Int) {
+            var size = UInt32(value).littleEndian
+            withUnsafeBytes(of: &size) { data.append(contentsOf: $0) }
+        }
+        appendLength(8)
+        data.append(contentsOf: "PKGV0001".utf8)
+        appendLength(1)
+        appendLength(name.utf8.count)
+        data.append(contentsOf: name.utf8)
+        appendLength(0)
+        appendLength(json.utf8.count)
+        data.append(contentsOf: json.utf8)
+        return data
+    }
+
+    func testSceneSourceIsRequiredAndPartialDownloadCanBeRepaired() async throws {
+        let directory = try temporaryDirectory(), folder = try temporaryDirectory()
+        let original = library(at: directory)
+        try Data(#"{"type":"scene","file":"custom.json"}"#.utf8).write(to: folder.appendingPathComponent("project.json"))
+        var completions: [(URL?) -> Void] = []
+        let vm = WorkshopViewModel(library: original, keyProvider: { nil }, steamcmdAvailable: true,
+                                   usernameProvider: { "fixture" }, usernameSaver: { _ in },
+                                   downloader: { _, _, _, completion in completions.append(completion); return nil })
+        let remote = item()
+        vm.download(remote)
+        completions.last?(folder)
+        await pump()
+        XCTAssertEqual(vm.downloadState(for: remote)?.phase, .failed)
+        XCTAssertTrue(original.entries.isEmpty)
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("custom.json"))
+        vm.download(remote)
+        XCTAssertEqual(completions.count, 2)
+        completions.last?(folder)
+        await pump()
+        XCTAssertEqual(vm.downloadState(for: remote)?.phase, .done)
+        XCTAssertEqual(original.entries.count, 1)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("custom.json"))
+        XCTAssertNil(vm.downloadState(for: remote))
+        try Data("not a scene".utf8).write(to: folder.appendingPathComponent("scene.json"))
+        XCTAssertNil(vm.downloadState(for: remote))
+        try Data(#"{"objects":[]}"#.utf8).write(to: folder.appendingPathComponent("scene.json"))
+        XCTAssertEqual(vm.downloadState(for: remote)?.phase, .done)
+        try Data("invalid".utf8).write(to: folder.appendingPathComponent("custom.json"))
+        XCTAssertNil(vm.downloadState(for: remote), "A malformed declared file has precedence over scene.json")
+    }
+
+    func testWorkshopUsesMountSourceAndRejectsBrokenOrMissingPackageScene() throws {
+        let library = library(at: try temporaryDirectory()), folder = try temporaryDirectory()
+        try Data(#"{"type":"scene","file":"custom.json"}"#.utf8).write(to: folder.appendingPathComponent("project.json"))
+        let package = folder.appendingPathComponent("custom.pkg")
+        try Data("incomplete".utf8).write(to: package)
+        XCTAssertThrowsError(try library.registerDownload(folder, workshopItemID: "10"))
+        try scenePackage("unrelated.json").write(to: package)
+        XCTAssertThrowsError(try library.registerDownload(folder, workshopItemID: "10"))
+        try scenePackage("custom.json").write(to: package)
+        let entry = try library.registerDownload(folder, workshopItemID: "10")
+        XCTAssertTrue(library.isUsableWorkshopEntry(entry))
+        try scenePackage("custom.json", json: "broken").write(to: package, options: .atomic)
+        XCTAssertFalse(library.isUsableWorkshopEntry(entry))
+        try scenePackage("custom.json", json: #"{"objects":[]}"#).write(to: package, options: .atomic)
+        XCTAssertTrue(library.isUsableWorkshopEntry(entry))
+    }
+
+    func testMissingPresetDependencyIsExplainedAndResolvesByRemoteIDUntilSourceDisappears() async throws {
+        let original = library(at: try temporaryDirectory())
+        let preset = try temporaryDirectory(), source = try wallpaperFolder()
+        try Data(#"{"type":"preset","dependency":"777"}"#.utf8).write(to: preset.appendingPathComponent("project.json"))
+        var finish: ((URL?) -> Void)?
+        let vm = WorkshopViewModel(library: original, keyProvider: { nil }, steamcmdAvailable: true,
+                                   usernameProvider: { "fixture" }, usernameSaver: { _ in },
+                                   downloader: { _, _, _, completion in finish = completion; return nil })
+        let remote = item()
+        vm.download(remote)
+        finish?(preset)
+        await pump()
+        XCTAssertEqual(vm.downloadState(for: remote)?.phase, .failed)
+        XCTAssertTrue(vm.downloadState(for: remote)?.failureReason?.contains("777") == true)
+        XCTAssertTrue(original.entries.isEmpty)
+        _ = try original.registerDownload(source, workshopItemID: "777")
+        vm.download(remote)
+        finish?(preset)
+        await pump()
+        XCTAssertEqual(vm.downloadState(for: remote)?.phase, .done)
+        try FileManager.default.removeItem(at: source.appendingPathComponent("wallpaper.mp4"))
+        XCTAssertNil(vm.downloadState(for: remote))
+        try Data().write(to: source.appendingPathComponent("wallpaper.mp4"))
+        XCTAssertNil(vm.downloadState(for: remote))
+        try Data([1]).write(to: source.appendingPathComponent("wallpaper.mp4"))
+        XCTAssertEqual(vm.downloadState(for: remote)?.phase, .done)
+    }
+
+    func testIncompleteWebImageUnsupportedApplicationAndLoopingPresetsAreNotInstalled() throws {
+        let library = library(at: try temporaryDirectory()), root = try temporaryDirectory()
+        for type in ["web", "image", "application"] {
+            let folder = root.appendingPathComponent(type)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(#"{"type":"\#(type)","file":"asset"}"#.utf8).write(to: folder.appendingPathComponent("project.json"))
+            try Data().write(to: folder.appendingPathComponent("asset"))
+            XCTAssertThrowsError(try library.registerDownload(folder, workshopItemID: "11"))
+            if type == "application" {
+                try Data([1]).write(to: folder.appendingPathComponent("asset"))
+                XCTAssertThrowsError(try library.registerDownload(folder, workshopItemID: "11"))
+            }
+        }
+        for (name, dependency) in [("a", "b"), ("b", "a")] {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(#"{"type":"preset","dependency":"\#(dependency)"}"#.utf8).write(to: folder.appendingPathComponent("project.json"))
+        }
+        XCTAssertThrowsError(try library.registerDownload(root.appendingPathComponent("a"), workshopItemID: "11"))
+        XCTAssertTrue(library.entries.isEmpty)
+    }
+
 }

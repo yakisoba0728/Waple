@@ -193,6 +193,9 @@ final class DesktopIntegrationTests: XCTestCase {
 
     func testStillOutputURL_sanitizesId() {
         let out = StillWallpaper.outputURL(projectId: "abc 123!", stillDir: URL(fileURLWithPath: "/s"))
-        XCTAssertEqual(out, URL(fileURLWithPath: "/s/abc-123.png"))
+        XCTAssertEqual(out.deletingLastPathComponent().path, "/s")
+        XCTAssertTrue(out.lastPathComponent.hasPrefix("abc-123-"))
+        XCTAssertEqual(out.pathExtension, "png")
+        XCTAssertNotEqual(out, StillWallpaper.outputURL(projectId: "abc-123", stillDir: URL(fileURLWithPath: "/s")))
     }
 }

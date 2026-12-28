@@ -37,11 +37,34 @@ func backupCorruptStoreFile(_ url: URL, _ corrupt: inout Bool) -> Bool {
 /// 비어있는 메모리 상태로 멀쩡한 원본을 덮어쓰는 걸 막아야 한다.
 func readStoreFile(_ url: URL, what: String, note: String, loadFailed: inout Bool) -> Data? {
     do { return try Data(contentsOf: url) }
-    catch CocoaError.fileReadNoSuchFile { return nil }  // 최초 실행: 파일 없음(정상)
+    catch CocoaError.fileReadNoSuchFile {
+        // 보조 저장소만 독립 사용해도 첫 쓰기가 성공해야 한다. 로드 이후 사라진 디렉터리는
+        // 저장 시 임의로 다시 만들지 않는다(외장 볼륨 마운트 해제 등).
+        do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) }
+        catch { NSLog("%@", "[Waple] cannot prepare storage for \(what): \(error)") }
+        return nil
+    }
     catch {
         NSLog("%@", "[Waple] \(what) unreadable — \(note): \(error)")
         loadFailed = true
         return nil
+    }
+}
+
+/// 편집본의 원자적 쓰기가 성공한 뒤에만 호출자가 메모리 상태를 바꾼다.
+/// 읽기 오류와 손상 원본 백업 실패는 디스크 쓰기 실패와 똑같이 UI까지 전달한다.
+func saveStoreFile<Value: Encodable>(_ value: Value, at url: URL, loadFailed: Bool, corrupt: inout Bool,
+                                      backup: (URL, inout Bool) -> Bool = backupCorruptStoreFile) -> Bool {
+    guard !loadFailed, backup(url, &corrupt) else {
+        NSLog("%@", "[Waple] preserving unreadable or unbacked original at \(url.path)")
+        return false
+    }
+    do {
+        try JSONEncoder().encode(value).write(to: url, options: .atomic)
+        return true
+    } catch {
+        NSLog("%@", "[Waple] save failed at \(url.path): \(error)")
+        return false
     }
 }
 
@@ -71,36 +94,27 @@ public final class MonitorAssignmentStore {
 
     public func assignment(for screenKey: String) -> String? { map[screenKey] }
 
-    public func setAssignment(_ entryId: String?, for screenKey: String) {
-        map[screenKey] = entryId
-        save()
+    @discardableResult
+    public func setAssignment(_ entryId: String?, for screenKey: String) -> Bool {
+        var next = map
+        next[screenKey] = entryId
+        return commit(next)
     }
 
     /// 현재 할당 전체(설정 UI 표시용).
     public var all: [String: String] { map }
 
     /// 라이브러리 제거 연동: 이 엔트리를 가리키는 화면 할당 전부 해제(orphan 정리).
-    public func removeAssignments(entryId: String) {
-        let keys = map.filter { $0.value == entryId }.map(\.key)
-        guard !keys.isEmpty else { return }
-        for k in keys { map.removeValue(forKey: k) }
-        save()
+    @discardableResult
+    public func removeAssignments(entryId: String) -> Bool {
+        commit(map.filter { $0.value != entryId })
     }
 
-    private func save() {
-        guard !loadFailed else {
-            NSLog("%@", "[Waple] monitors.json save skipped — earlier read failed transiently, avoiding clobber")
-            return
-        }
-        guard backupCorruptFile(fileURL, &corrupt) else {
-            NSLog("%@", "[Waple] monitors.json save skipped — corrupt original backup failed, avoiding clobber")
-            return
-        }
-        do {
-            let data = try JSONEncoder().encode(map)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            NSLog("%@", "[Waple] monitor assignments save failed: \(error)")
-        }
+    private func commit(_ next: [String: String]) -> Bool {
+        guard next != map else { return true }
+        guard saveStoreFile(next, at: fileURL, loadFailed: loadFailed, corrupt: &corrupt,
+                            backup: backupCorruptFile) else { return false }
+        map = next
+        return true
     }
 }

@@ -40,23 +40,26 @@ public final class PlaylistStateTimeStore {
     public var elapsedByScreen: [String: Float] { elapsed }
 
     /// 덮어쓴다. 유닉스 시각은 파일 머리에 그대로 실린다(WE 도 기록 시각을 쓴다).
-    public func save(_ map: [String: Float], now: Date = Date()) {
-        elapsed = map
+    @discardableResult
+    public func save(_ map: [String: Float], now: Date = Date()) -> Bool {
         guard !loadFailed else {
             NSLog("%@", "[Waple] \(Self.fileName) save skipped — earlier read failed transiently, avoiding clobber")
-            return
+            return false
         }
         guard backupCorruptStoreFile(fileURL, &corrupt) else {
             NSLog("%@", "[Waple] \(Self.fileName) save skipped — corrupt original backup failed, avoiding clobber")
-            return
+            return false
         }
         // 두 라벨(`exactly:`/`clamping:`)로만 좁힌다 — 시스템 시계가 어디에 있든 트랩하지 않는다.
         let seconds = UInt32(clamping: Int64(exactly: now.timeIntervalSince1970.rounded()) ?? 0)
         do {
             try PlaylistStateTimeFile.encode(elapsedByName: map, timestamp: seconds)
                 .write(to: fileURL, options: .atomic)
+            elapsed = map
+            return true
         } catch {
             NSLog("%@", "[Waple] \(Self.fileName) save failed: \(error)")
+            return false
         }
     }
 }

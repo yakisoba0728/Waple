@@ -47,6 +47,16 @@ enum GlobalPlaybackSettings {
 
     /// 현재 전역 정책. **미설정 키는 WE 기본값**(`PlaybackPolicy.weDefault`)이다 —
     /// 처음 실행하는 사용자가 WE 와 같은 동작을 얻는다는 뜻이고, 그것이 이 프로젝트의 목표다.
+    static var pauseWhenLocked: Bool {
+        get { defaults.bool(forKey: prefix + "pauseWhenLocked") }
+        set { defaults.set(newValue, forKey: prefix + "pauseWhenLocked") }
+    }
+
+    static var allowsPlaybackRequests: Bool {
+        get { defaults.bool(forKey: prefix + "allowsPlaybackRequests") }
+        set { defaults.set(newValue, forKey: prefix + "allowsPlaybackRequests") }
+    }
+
     static var current: PlaybackPolicy {
         var stored: [String: String] = [:]
         for trigger in PlaybackTrigger.allCases {

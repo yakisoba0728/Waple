@@ -19,10 +19,11 @@ final class AppUIV07RegressionTests: XCTestCase {
         let entries = [entry("a", typeRaw: "scene"),
                        entry("b", typeRaw: "video"),
                        entry("c", typeRaw: "web"),
+                       entry("e", typeRaw: "image"),
                        entry("d", typeRaw: "preset")]   // .all 매핑 — 사이드바에 토글 없음
-        var c = LibraryFilterCriteria(); c.types = [.scene, .video, .web]   // available 전체
-        XCTAssertEqual(applyIds(entries, c), ["d", "c", "b", "a"],
-                       "유형 3종 전체 체크는 무필터와 같아야 한다 — .all 매핑 배경도 보여야 함")
+        var c = LibraryFilterCriteria(); c.types = [.scene, .video, .web, .image]   // available 전체
+        XCTAssertEqual(applyIds(entries, c), ["d", "e", "c", "b", "a"],
+                       "유형 4종 전체 체크는 무필터와 같아야 한다 — .all 매핑 배경도 보여야 함")
     }
 
     func testPartialTypeSelection_stillFiltersAllMappedEntries() {

@@ -16,26 +16,22 @@ public final class FavoritesStore {
 
     public func isFavorite(_ id: String) -> Bool { ids.contains(id) }
 
-    public func toggle(_ id: String) {
-        if !ids.insert(id).inserted { ids.remove(id) }
-        save()
+    @discardableResult
+    public func toggle(_ id: String) -> Bool {
+        var next = ids
+        if !next.insert(id).inserted { next.remove(id) }
+        return commit(next)
     }
 
-    public func remove(_ id: String) {
-        guard ids.remove(id) != nil else { return }
-        save()
+    @discardableResult
+    public func remove(_ id: String) -> Bool {
+        guard ids.contains(id) else { return true }
+        return commit(ids.subtracting([id]))
     }
 
-    private func save() {
-        guard !loadFailed else {
-            NSLog("%@", "[Waple] favorites.json save skipped — earlier read failed transiently, avoiding clobber")
-            return
-        }
-        guard backupCorruptStoreFile(fileURL, &corrupt) else {
-            NSLog("%@", "[Waple] favorites save skipped — corrupt original backup failed, avoiding clobber")
-            return
-        }
-        do { try JSONEncoder().encode(ids).write(to: fileURL, options: .atomic) }
-        catch { NSLog("%@", "[Waple] favorites save failed: \(error)") }
+    private func commit(_ next: Set<String>) -> Bool {
+        guard saveStoreFile(next, at: fileURL, loadFailed: loadFailed, corrupt: &corrupt) else { return false }
+        ids = next
+        return true
     }
 }

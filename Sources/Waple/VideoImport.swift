@@ -1,10 +1,76 @@
 import AVFoundation
 import AppKit
 import Foundation
+import ImageIO
 import WapleCore
 import WapleLibrary
+import WapleRender
 
-/// 원시 mp4/mov 파일을 최소 project.json 배경으로 감싸 가져올 수 있게 준비한다(작업 5, OWE 계보).
+/// 등록에 실패하면 이 호출이 만든 새 폴더만 정리한다. 원본과 기존 관리 폴더는 수정하지 않는다.
+private enum ManagedMediaImport {
+    static func prepare(source url: URL, baseDirectory: URL, fallback: String,
+                        finalize: (URL, URL, String) throws -> Void) -> URL? {
+        let fm = FileManager.default
+        let source = url.resolvingSymlinksInPath()
+        guard url.isFileURL,
+              (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        let title = url.deletingPathExtension().lastPathComponent
+        let base = WallpaperPathSecurity.normalizedPathComponent(title) ?? fallback
+        let imports = baseDirectory.appendingPathComponent("imports", isDirectory: true)
+        guard (try? fm.createDirectory(at: imports, withIntermediateDirectories: true)) != nil,
+              WallpaperPathSecurity.containedFileURL("imports", root: baseDirectory) != nil else { return nil }
+        let unique = VideoImport.uniqueFolderName(base: base) {
+            fm.fileExists(atPath: imports.appendingPathComponent($0, isDirectory: true).path)
+        }
+        let folder = imports.appendingPathComponent(unique, isDirectory: true)
+        guard (try? fm.createDirectory(at: folder, withIntermediateDirectories: false)) != nil else { return nil }
+        do {
+            let file = url.lastPathComponent
+            let safe = WallpaperPathSecurity.normalizedPathComponent(file) == file
+                ? file : "\(fallback).\(url.pathExtension)"
+            let dest = folder.appendingPathComponent(safe)
+            try fm.copyItem(at: source, to: dest)
+            try finalize(folder, dest, title)
+            return folder
+        } catch {
+            try? fm.removeItem(at: folder)
+            return nil
+        }
+    }
+}
+
+enum ImageImport {
+    static func isImageFile(_ url: URL) -> Bool {
+        ImageFormats.supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func prepare(from url: URL, baseDirectory: URL) -> URL? {
+        guard isImageFile(url) else { return nil }
+        return ManagedMediaImport.prepare(source: url, baseDirectory: baseDirectory, fallback: "image") { folder, dest, title in
+            let preview = dest.lastPathComponent.lowercased() == "preview.png" ? "waple-preview.png" : "preview.png"
+            let metadata = ["type": "image", "file": dest.lastPathComponent, "title": title, "preview": preview]
+            try JSONEncoder().encode(metadata).write(to: folder.appendingPathComponent("project.json"), options: .atomic)
+            let project = try ProjectJSONParser.parse(folderURL: folder)
+            let image = try StillImageRenderer.decode(project: project)
+            // 격자 미리보기는 작은 정지 이미지로 고정한다. GIF·다중 페이지 이미지도 재생과 같은 첫 장이다.
+            let scale = min(1, 512 / CGFloat(max(image.width, image.height)))
+            guard let width = Int(exactly: max(1, (CGFloat(image.width) * scale).rounded())),
+                  let height = Int(exactly: max(1, (CGFloat(image.height) * scale).rounded())),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let writer = CGImageDestinationCreateWithURL(folder.appendingPathComponent(preview) as CFURL,
+                                                               "public.png" as CFString, 1, nil)
+            else { throw CocoaError(.fileWriteUnknown) }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let thumb = context.makeImage() else { throw CocoaError(.fileWriteUnknown) }
+            CGImageDestinationAddImage(writer, thumb, nil)
+            guard CGImageDestinationFinalize(writer) else { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+}
+
 enum VideoImport {
     static let extensions: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
 
@@ -16,43 +82,14 @@ enum VideoImport {
     /// 성공 시 importFolder 대상 폴더 URL, 실패 시 nil.
     static func prepare(from videoURL: URL,
                         baseDirectory: URL = LibraryStore.defaultBaseDirectory()) -> URL? {
-        let fm = FileManager.default
-        let source = videoURL.resolvingSymlinksInPath()
-        guard videoURL.isFileURL, isVideoFile(videoURL),
-              (try? source.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
-        let name = videoURL.deletingPathExtension().lastPathComponent
-        let importsDir = baseDirectory.appendingPathComponent("imports", isDirectory: true)
-        // 폴더명 충돌 시 -2, -3 … 회피 — 기존 가져오기를 말없이 덮어쓰지 않는다(P-D2).
-        let unique = uniqueFolderName(base: name.isEmpty ? "video" : name) {
-            fm.fileExists(atPath: importsDir.appendingPathComponent($0, isDirectory: true).path)
+        guard isVideoFile(videoURL) else { return nil }
+        return ManagedMediaImport.prepare(source: videoURL, baseDirectory: baseDirectory, fallback: "video") { folder, dest, title in
+            writePreview(from: dest, to: folder.appendingPathComponent("preview.jpg"))
+            let json = ProjectJSONBuilder.videoProject(file: dest.lastPathComponent, preview: "preview.jpg", title: title)
+            try Data(json.utf8).write(to: folder.appendingPathComponent("project.json"), options: .atomic)
         }
-        let folder = importsDir.appendingPathComponent(unique, isDirectory: true)
-        guard (try? fm.createDirectory(at: folder, withIntermediateDirectories: true)) != nil else { return nil }
-
-        // F583: 이후 단계(복사·project.json 기록) 실패 시 만든 폴더를 정리한다 — 안 하면 빈/부분
-        // 폴더가 고아로 남아 다음 임포트의 uniqueFolderName 이 불필요한 -2 접미를 붙인다.
-        let fileName = videoURL.lastPathComponent
-        let dest = folder.appendingPathComponent(fileName)
-        try? fm.removeItem(at: dest)
-        guard (try? fm.copyItem(at: source, to: dest)) != nil else {
-            try? fm.removeItem(at: folder)
-            return nil
-        }
-
-        writePreview(from: dest, to: folder.appendingPathComponent("preview.jpg"))
-
-        let json = ProjectJSONBuilder.videoProject(file: fileName, preview: "preview.jpg", title: name)
-        guard (try? Data(json.utf8).write(to: folder.appendingPathComponent("project.json"), options: .atomic)) != nil
-        else {
-            try? fm.removeItem(at: folder)
-            return nil
-        }
-        return folder
     }
 
-    /// 충돌 없는 폴더명(순수): base 가 없으면 그대로, 있으면 "base-2", "base-3" … 첫 빈 이름.
-    /// ponytail: '같은 원본 재가져오기' 판별(내용 비교)은 생략 — 존재하면 무조건 suffix.
-    /// 다른 배경을 말없이 덮어쓰는 유실보다 중복 폴더가 낫다. 필요해지면 원본 파일 크기 비교로 승급.
     static func uniqueFolderName(base: String, existing: (String) -> Bool) -> String {
         guard existing(base) else { return base }
         var n = 2

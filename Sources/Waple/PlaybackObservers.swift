@@ -51,16 +51,90 @@ enum PowerSourceObserver {
 // MARK: 오디오
 
 enum SystemAudioObserver {
-    /// 순수. `kAudioDevicePropertyDeviceIsRunningSomewhere` 는 "이 장치를 **누군가** 물고
-    /// 있는가" 라서, 우리 자신이 소리를 내고 있으면 그것도 1 이 된다.
-    ///
-    /// **그래서 우리가 내는 소리를 빼야 한다.** 안 빼면 오디오 반응 벽지가 스스로를 멈추는
-    /// 되먹임이 생긴다(`playbackaudio=pause` 인 사용자에서). WE 는 WASAPI 세션을 열거해
-    /// 자기 세션을 제외하는데, CoreAudio 의 이 속성에는 그런 분해가 없다 — 그래서
-    /// "우리가 재생 중인가" 를 호출부에서 받아 뺀다.
-    static func isOtherAppPlaying(deviceRunningSomewhere: Bool, weArePlayingAudio: Bool) -> Bool {
-        deviceRunningSomewhere && !weArePlayingAudio
+    /// Core Audio process evidence distinguishes a simultaneous player from Waple itself.
+    /// Keep the earlier device-only estimate if the process view is unavailable or incomplete.
+    static func isOtherAppPlaying(deviceRunningSomewhere: Bool, weArePlayingAudio: Bool,
+                                  otherProcessOutput: () -> Bool? = { nil }) -> Bool {
+        guard deviceRunningSomewhere else { return false }
+        return otherProcessOutput() ?? !weArePlayingAudio
     }
+
+    static func otherProcessOutput(hasLocalWebAudio: Bool) -> Bool? {
+        #if os(macOS)
+        guard #available(macOS 14.2, *) else { return nil }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard let device = value(system, kAudioHardwarePropertyDefaultOutputDevice), device != 0,
+              let processes = objects(system, kAudioHardwarePropertyProcessObjectList),
+              !processes.isEmpty else { return nil }
+        var complete = true
+        for process in processes {
+            guard let running = value(process, kAudioProcessPropertyIsRunningOutput) else {
+                complete = false
+                continue
+            }
+            guard running != 0 else { continue }
+            guard let pid = value(process, kAudioProcessPropertyPID), pid > 0 else {
+                complete = false
+                continue
+            }
+            guard pid != UInt32(bitPattern: ProcessInfo.processInfo.processIdentifier) else { continue }
+            guard let devices = objects(process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput)
+            else { complete = false; continue }
+            guard devices.contains(device) else { continue }
+            // WebKit may render media in a helper process. Do not count a potentially shared
+            // helper as an independent application while one of our pages is audible.
+            if hasLocalWebAudio {
+                guard let bundle = bundleID(process) else { complete = false; continue }
+                if bundle.hasPrefix("com.apple.WebKit.") || bundle == Bundle.main.bundleIdentifier { continue }
+            }
+            return true
+        }
+        return complete ? false : nil
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(macOS)
+    private static func value(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                mElement: kAudioObjectPropertyElementMain)
+        var result: UInt32 = 0
+        guard var bytes = UInt32(exactly: MemoryLayout.size(ofValue: result)) else { return nil }
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &bytes, &result) == noErr,
+              bytes == MemoryLayout<UInt32>.size else { return nil }
+        return result
+    }
+
+    private static func objects(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                                scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID]? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        let stride = MemoryLayout<AudioObjectID>.stride
+        var bytes: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &bytes) == noErr,
+              let capacityBytes = Int(exactly: bytes), capacityBytes > 0,
+              capacityBytes % stride == 0, capacityBytes / stride <= 65_536 else { return nil }
+        var ids = [AudioObjectID](repeating: 0, count: capacityBytes / stride)
+        let success = ids.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return false }
+            return AudioObjectGetPropertyData(object, &address, 0, nil, &bytes, base) == noErr
+        }
+        guard success, let returnedBytes = Int(exactly: bytes),
+              returnedBytes % stride == 0, returnedBytes <= capacityBytes else { return nil }
+        return Array(ids.prefix(returnedBytes / stride))
+    }
+
+    @available(macOS 14.2, *)
+    private static func bundleID(_ process: AudioObjectID) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var result: Unmanaged<CFString>?
+        guard var bytes = UInt32(exactly: MemoryLayout.size(ofValue: result)) else { return nil }
+        guard AudioObjectGetPropertyData(process, &address, 0, nil, &bytes, &result) == noErr,
+              let result else { return nil }
+        return result.takeRetainedValue() as String
+    }
+    #endif
 
     /// 플랫폼 리더 — 기본 출력 장치가 누군가에게 물려 있는가.
     /// 실패(장치 없음·권한 없음)는 **false** 로 떨어뜨린다. 관측 실패로 벽지를 멈추는 것보다

@@ -7,7 +7,7 @@ import WapleLibrary
 /// 두 벌이 되고, 두 벌은 갈라진다(종전 라벨은 사이드바가 쓰는 "씬" 이 아니라 "장면" 이었다).
 /// `.all` 은 사이드바 행이 아니라 이 열거의 '무필터' 값이다(`LibraryFiltering.entryType` 참조).
 enum LibraryTypeFilter: String, CaseIterable {
-    case all, scene, video, web
+    case all, scene, video, web, image
 }
 
 enum LibrarySortOrder: String, CaseIterable {
@@ -66,7 +66,7 @@ enum LibraryFiltering {
         let allRatings = availableRatings ?? Set(entries.compactMap(\.contentRating))
         // 감사 V07: 유형 축도 동일 규약 — available 은 사이드바가 나열하는 고정 3종(동적 유도 불필요).
         // 3종 전부 체크 = 무필터 — entryType 이 .all 로 매핑되는 배경(preset 등)도 그대로 보인다.
-        let allTypes: Set<LibraryTypeFilter> = [.scene, .video, .web]
+        let allTypes = Set(LibraryTypeFilter.allCases).subtracting([.all])
         let q = search.trimmingCharacters(in: .whitespaces)
         if !q.isEmpty {
             // 제목뿐 아니라 태그·지역화 유형 라벨까지 매칭(합집합) — 사용자가 장르/테마 단어로 검색해도
@@ -112,7 +112,9 @@ enum LibraryFiltering {
     }
 
     static func entryType(_ e: LibraryEntry) -> LibraryTypeFilter {
-        switch WallpaperType.from(e.typeRaw) {
+        let type = WallpaperType.from(e.typeRaw)
+        if type.isImage { return .image }
+        switch type {
         case .scene: return .scene
         case .video: return .video
         case .web: return .web

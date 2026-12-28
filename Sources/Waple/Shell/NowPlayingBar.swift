@@ -62,7 +62,9 @@ enum NowPlayingSubtitle {
     /// 표시용 유형 라벨. 계산 프로퍼티/함수가 생 리터럴을 돌려주면 커버리지 스캔에 안 걸리므로
     /// 열거 라벨은 전부 `NSLocalizedString` 으로 감싼다(미지 타입은 WE 원문이라 번역 대상 아님).
     static func typeLabel(_ raw: String) -> String {
-        switch WallpaperType.from(raw) {
+        let type = WallpaperType.from(raw)
+        if type.isImage { return NSLocalizedString("이미지", comment: "배경 유형") }
+        switch type {
         case .scene: return NSLocalizedString("장면", comment: "배경 유형")
         case .video: return NSLocalizedString("동영상", comment: "배경 유형")
         case .web: return NSLocalizedString("웹", comment: "배경 유형")
@@ -106,13 +108,8 @@ struct NowPlayingBar: View {
     /// 재생목록 팝오버 폭. 역시 이 화면 전용 상수다.
     private static let playlistPopoverWidth: CGFloat = 280
 
-    private var appliedEntry: LibraryEntry? {
-        // F495: 전역 선택만 볼 경우 할당-전용 세션에서 재생 중인데도 "적용된 배경 없음"으로 표시됨.
-        // 감사 V06: 대상 id 는 키 정렬 순(결정적) — Dictionary values 순회는 실행마다 달랐다.
-        NowPlayingSubtitle.displayedEntry(global: viewModel.globalEntry,
-                                          assignedIds: NowPlayingSubtitle.sortedAssignedIds(viewModel.monitors.all),
-                                          entries: viewModel.entries)
-    }
+    private var appliedEntry: LibraryEntry? { viewModel.nowPlayingEntry }
+    private var playbackTypeRaw: String? { appliedEntry.map { viewModel.playbackType(for: $0).storageString } }
 
     var body: some View {
         HStack(spacing: Space.stackGap) {
@@ -147,7 +144,7 @@ struct NowPlayingBar: View {
 
             // w5d-settings-ia: 동영상 음량/배속 — 재생 컨텍스트(appliedEntry)를 이미 아는 하단 바로
             // 설정 창에서 이관. 적용된 배경이 동영상일 때만 노출(그 외엔 컨트롤할 대상이 없다).
-            if NowPlayingSubtitle.showsVolumeControl(typeRaw: appliedEntry?.typeRaw) {
+            if NowPlayingSubtitle.showsVolumeControl(typeRaw: playbackTypeRaw) {
                 videoControlsMenu
             }
 
@@ -161,7 +158,7 @@ struct NowPlayingBar: View {
             Button { openWallpaperPanel() } label: {
                 Label("가져오기", systemImage: "plus")
             }
-            .help("Wallpaper Engine 폴더·zip·동영상 가져오기")
+            .help("Wallpaper Engine 폴더·ZIP·동영상·이미지 가져오기")
         }
         .padding(.horizontal, Space.barInset)
         // 고정 높이가 아니라 하한이다 — 큰 글씨 설정에서 고정 56pt 는 글자를 자른다.
@@ -182,7 +179,7 @@ struct NowPlayingBar: View {
                  ?? NSLocalizedString("적용된 배경 없음", comment: "하단 바 — 적용된 배경이 없을 때 제목"))
                 .font(Typography.bodyEmphasis)
                 .lineLimit(1)
-            Text(NowPlayingSubtitle.text(typeRaw: appliedEntry?.typeRaw,
+            Text(NowPlayingSubtitle.text(typeRaw: playbackTypeRaw,
                                          playlistCount: viewModel.playlist.ids.count,
                                          intervalMinutes: viewModel.playlist.intervalMinutes,
                                          playlistEnabled: viewModel.playlist.enabled))
@@ -218,7 +215,7 @@ struct NowPlayingBar: View {
     /// 대상은 videoTargetIds()(모니터별 할당 포함, 설정 창과 동일 소스).
     /// 배속 섹션 노출 — 동영상일 때만. 음량은 씬에도 열려 있다(showsVolumeControl).
     private var showsRate: Bool {
-        NowPlayingSubtitle.showsVideoControls(typeRaw: appliedEntry?.typeRaw)
+        NowPlayingSubtitle.showsVideoControls(typeRaw: playbackTypeRaw)
     }
 
     private var videoControlsMenu: some View {
@@ -295,10 +292,11 @@ struct NowPlayingBar: View {
 
     /// 재생목록 관리: 자동 전환·간격 + 선택 항목 추가/제거 + 목록.
     private var playlistPopover: some View {
-        VStack(alignment: .leading, spacing: Space.md) {
+        let playlistId = viewModel.playlist.selectedPlaylistId
+        return VStack(alignment: .leading, spacing: Space.md) {
             Picker("저장된 재생목록", selection: Binding(get: { viewModel.playlist.selectedPlaylistId },
                 set: { id in
-                    _ = viewModel.playlist.selectPlaylist(id: id)
+                    guard viewModel.playlist.selectPlaylist(id: id) else { return }
                     viewModel.objectWillChange.send()
                     viewModel.onPlaylistChanged?()
                 })) {
@@ -308,26 +306,23 @@ struct NowPlayingBar: View {
             // 재평가되지 않는다 — togglePlaylist 전례처럼 owning VM 에 objectWillChange 를 쏘아 갱신을 건다.
             Toggle("자동 전환", isOn: Binding(
                 get: { viewModel.playlist.enabled },
-                set: { viewModel.playlist.enabled = $0; viewModel.objectWillChange.send(); viewModel.onPlaylistChanged?() }))
+                set: { value in viewModel.updatePlaylist(id: playlistId) { $0.enabled = value } }))
             HStack {
                 Text("전환 간격(분)")
                 TextField("전환 간격(분)", value: Binding(
                     get: { viewModel.playlist.configuration.delayMinutes },
                     set: { value in
-                        var configuration = viewModel.playlist.configuration
-                        configuration.delayMinutes = value
-                        viewModel.playlist.configuration = configuration
-                        viewModel.objectWillChange.send(); viewModel.onPlaylistChanged?()
+                        viewModel.updatePlaylist(id: playlistId) { $0.delayMinutes = value }
                     }), format: .number)
             }
             // w5d-playback: 고정 순서만 순환하던 자동 전환에 무작위 순서 옵션 추가.
             Toggle("셔플(무작위 순서)", isOn: Binding(
                 get: { viewModel.playlist.shuffle },
-                set: { viewModel.playlist.shuffle = $0; viewModel.objectWillChange.send(); viewModel.onPlaylistChanged?() }))
+                set: { value in viewModel.updatePlaylist(id: playlistId) { $0.shuffle = value } }))
             if let focused = viewModel.focusedEntry {
                 // 종전엔 문자열 보간으로 라벨을 만들어 번역이 조용히 사라졌다(비현지화 오버로드).
                 // 포맷 지정자로 조립해 en.lproj 키를 고정한다.
-                Button { viewModel.togglePlaylist(focused) } label: {
+                Button { viewModel.togglePlaylist(focused, playlistId: playlistId) } label: {
                     Text(playlistToggleLabel(for: focused))
                 }
             }
@@ -351,7 +346,7 @@ struct NowPlayingBar: View {
                             .font(Typography.caption).lineLimit(1)
                         Spacer(minLength: 0)
                         Button {
-                            if let entry { viewModel.togglePlaylist(entry) }
+                            if let entry, viewModel.isInPlaylist(entry) { viewModel.togglePlaylist(entry, playlistId: playlistId) }
                         } label: {
                             Label("재생목록에서 제거", systemImage: "minus.circle")
                         }

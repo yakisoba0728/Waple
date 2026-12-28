@@ -4,28 +4,19 @@ import WapleLibrary
 
 /// `PlaylistStore`(우리 스키마) → `PlaylistSettings`(WE 스키마) 번역.
 ///
-/// **한 자리에만 둔다.** 두 스키마가 여러 곳에서 각자 매핑되기 시작하면 어느 쪽이 정본인지
-/// 알 수 없게 된다. 지금 대응은 이렇다:
-///
-/// | Waple | WE | 근거 |
-/// | --- | --- | --- |
-/// | `enabled == false` | `mode = never` | `never` 는 파서가 `delay` 를 0 으로 덮어(0x140075d41) 타이머가 0.01분 가드에 걸려 멎는다 — "자동 전환 끔" 과 정확히 같은 동작이다 |
-/// | `enabled == true` | `mode = timer` | 기본값 1 = timer |
-/// | `shuffle` | `order = random` / `sorted` | 셔플 켜짐이 곧 WE 의 소진형 셔플백이다 |
-/// | `intervalMinutes` | `delay`(분) | WE 는 실수 분(하한 0.01)이고 우리는 정수 분(하한 1)이라 **우리가 더 좁다** |
-///
-/// The legacy Bool/int overload below keeps its original disabled options for
-/// compatibility. The production configuration overload consumes saved options.
+/// 저장된 목록은 실수 분 간격과 WE의 모드 전체를 사용한다. Waple의 로그인 전용 옵션은
+/// 별도 로그인 실행 이벤트에서만 소비하므로 delay를 0으로 넘긴다. WE 원본 파서의 규약은 유지한다.
+/// 이전 Bool/정수 분 오버로드는 기존 데이터와 호출부의 동작을 보존한다.
 enum PlaylistSettingsBridge {
 
     static func shouldSchedule(configuration: PlaylistConfiguration) -> Bool {
-        configuration.enabled && !configuration.ids.isEmpty && configuration.mode != .never
+        configuration.enabled && !configuration.ids.isEmpty && configuration.mode != .never && configuration.mode != .logon
             && (configuration.ids.count > 1 || configuration.beginFirst
                 || configuration.mode == .daytime || configuration.mode == .dayOfWeek)
     }
 
     static func settings(configuration: PlaylistConfiguration) -> PlaylistSettings {
-        PlaylistSettings(delayMinutes: Float(configuration.delayMinutes),
+        PlaylistSettings(delayMinutes: configuration.mode == .logon ? 0 : Float(configuration.delayMinutes),
             order: configuration.shuffle ? .random : .sorted,
             mode: configuration.enabled ? configuration.mode : .never,
             videoSequence: configuration.videoSequence, updateOnPause: configuration.updateOnPause,
@@ -37,7 +28,7 @@ enum PlaylistSettingsBridge {
 
     static func items(configuration: PlaylistConfiguration) -> [PlaylistItem] {
         zip(configuration.ids, configuration.effectiveDaytimeEnds)
-            .map { PlaylistItem(file: $0.0, daytimeEnd: $0.1) }
+            .map { PlaylistItem(file: $0.0, daytimeEnd: $0.1, preset: configuration.presetIDs[$0.0] ?? "") }
     }
 
     static func settings(enabled: Bool, intervalMinutes: Int, shuffle: Bool) -> PlaylistSettings {
@@ -84,16 +75,42 @@ final class PlaylistDriver {
     typealias CandidateApply =
         (String, @escaping (WallpaperApplyResolution) -> Void) -> WallpaperApplyDisposition
 
-    private struct PendingAdvance {
-        let token: UInt64
+    /// One walk survives asynchronous media preparation. No index is mounted twice, even when
+    /// beginFirst and the sorted cursor both yield zero, or the shuffle bag refills mid-walk.
+    private final class Walk {
         let screenKey: String
-        let index: Int
-        let entryId: String
+        let configurationId: String?
+        let entries: [String]
+        let settings: PlaylistSettings
         let now: Date
-        let remainingAttempts: Int
-        let beginning: Bool
         let apply: CandidateApply
         let completion: (PlaylistAdvanceResolution) -> Void
+        var beginning: Bool
+        var visited = Set<Int>()
+        var drawsLeft: Int
+
+        init(screenKey: String, configurationId: String?, entries: [String], settings: PlaylistSettings,
+             now: Date, beginning: Bool, apply: @escaping CandidateApply,
+             completion: @escaping (PlaylistAdvanceResolution) -> Void) {
+            self.screenKey = screenKey
+            self.configurationId = configurationId
+            self.entries = entries
+            self.settings = settings
+            self.now = now
+            self.beginning = beginning
+            self.apply = apply
+            self.completion = completion
+            // Partial bag plus one refill covers all available candidates. Clock modes have a
+            // single authored slot, so a failure must not switch to a different time or weekday.
+            drawsLeft = settings.mode.usesTimerTick ? 2 * entries.count + 1 : 1
+        }
+    }
+
+    private struct PendingAdvance {
+        let token: UInt64
+        let walk: Walk
+        let index: Int
+        let beginning: Bool
     }
 
     /// 경과시간을 파일에 되쓰는 최소 간격. 매 틱 쓰면 1초마다 디스크가 돌고, 안 쓰면 강제 종료에
@@ -113,6 +130,8 @@ final class PlaylistDriver {
     private var lastConfigurationIds: [String: String] = [:]
     private var lastTick: Date?
     private var lastPersist: Date?
+    private var reportedPersistenceError = false
+    var onPersistenceFailure: (() -> Void)?
     /// 마지막으로 본 전역 선택. 우리가 건 것도 다음 sync 에서 여기 들어오므로, 값이 어긋난
     /// 한 틱 동안만 adopt 가 한 번 더 돌고(이미 0 인 시계를 0 으로 되돌린다) 그 뒤로 조용하다.
     private var lastGlobalEntryId: String?
@@ -172,7 +191,7 @@ final class PlaylistDriver {
             let changedConfiguration = lastConfigurationIds[key] != nil
                 && lastConfigurationIds[key] != configurationIds[key]
             runtime.apply(settings: settings, items: items, screenKey: key)
-            screenEntryIds[key] = items.map(\.file)
+            screenEntryIds[key] = items.map { $0.preset.isEmpty ? $0.file : $0.preset }
             let orderChanged = oldItems != nil && oldItems != screenEntryIds[key]
             if changedConfiguration || orderChanged || previouslyBegan != runtime.settings(for: key).beginFirst {
                 begunScreens.remove(key)
@@ -223,16 +242,12 @@ final class PlaylistDriver {
         guard pendingAdvance == nil else { return .pending }
         guard needsBeginning(screenKey: screenKey) else { return .failed }
         begunScreens.insert(screenKey)
-        return continueAdvance(screenKey: screenKey, now: now, remainingAttempts: ids(for: screenKey).count,
-                               beginning: true, apply: apply, completion: completion)
+        return startWalk(screenKey: screenKey, now: now, beginning: true, apply: apply, completion: completion)
     }
 
     /// 틱 한 번. **아직 아무것도 걸지 않는다** — 전진하고 싶은 화면 키만 돌려준다.
     ///
-    /// - Parameter isVideo: 그 화면에 지금 걸린 것이 동영상인가. 기본값 `false` 가 안전한 이유는
-    ///   이 값이 판정에 들어가는 두 관문(0x140076d81·0x140076d87)이 **둘 다 `videosequence`
-    ///   또는 인트로 래치가 참일 때만** 살아 있는데, 위 `PlaylistSettingsBridge` 가 그 둘을 모두
-    ///   끄기 때문이다. 그 키에 UI 가 생기면 여기에 실제 타입을 넘겨야 한다.
+    /// - Parameter isVideo: 인트로와 영상 종료 대기를 위해 실제 표시 중인 화면별 유형을 전달한다.
     func tick(now: Date, isPaused: Bool, isVideo: (String) -> Bool = { _ in false }) -> [String] {
         tick(now: now, isPaused: { _ in isPaused }, isVideo: isVideo)
     }
@@ -262,90 +277,88 @@ final class PlaylistDriver {
         completion: @escaping (PlaylistAdvanceResolution) -> Void = { _ in }
     ) -> WallpaperApplyDisposition {
         guard pendingAdvance == nil else { return .pending }
-        return continueAdvance(screenKey: screenKey, now: now,
-                               remainingAttempts: ids(for: screenKey).count,
-                               apply: apply, completion: completion)
+        return startWalk(screenKey: screenKey, now: now, beginning: false, apply: apply, completion: completion)
     }
 
     var hasPendingAdvance: Bool { pendingAdvance != nil }
 
-    private func continueAdvance(
-        screenKey: String,
-        now: Date,
-        remainingAttempts: Int,
-        beginning: Bool = false,
-        apply: @escaping CandidateApply,
-        completion: @escaping (PlaylistAdvanceResolution) -> Void
-    ) -> WallpaperApplyDisposition {
-        guard remainingAttempts > 0 else {
-            delayRetry(screenKey: screenKey, now: now)
-            completion(.exhausted(screenKey: screenKey))
-            return .failed
-        }
-        let reading = PlaylistClockReading(date: now, calendar: calendar)
-        let entries = ids(for: screenKey)
-        let attempts = runtime.settings(for: screenKey).mode.usesTimerTick ? remainingAttempts : 1
-        guard let index = beginning ? 0 : runtime.nextCandidate(screenKey: screenKey, now: reading),
-              entries.indices.contains(index) else {
-            delayRetry(screenKey: screenKey, now: now)
-            completion(.exhausted(screenKey: screenKey))
-            return .failed
-        }
-        let id = entries[index]
-        nextPendingToken &+= 1
-        let token = nextPendingToken
-        pendingAdvance = PendingAdvance(token: token, screenKey: screenKey, index: index,
-                                        entryId: id, now: now,
-                                        remainingAttempts: attempts - 1,
-                                        beginning: beginning,
-                                        apply: apply, completion: completion)
+    private func startWalk(screenKey: String, now: Date, beginning: Bool, apply: @escaping CandidateApply,
+                           completion: @escaping (PlaylistAdvanceResolution) -> Void) -> WallpaperApplyDisposition {
+        let walk = Walk(screenKey: screenKey, configurationId: lastConfigurationIds[screenKey],
+                        entries: ids(for: screenKey), settings: runtime.settings(for: screenKey),
+                        now: now, beginning: beginning, apply: apply, completion: completion)
+        return continueAdvance(walk)
+    }
 
-        let disposition = apply(id) { [weak self] resolution in
-            self?.resolvePendingAdvance(token: token, resolution: resolution)
-        }
-        switch disposition {
-        case .pending:
-            return .pending
-        case .applied:
-            guard pendingAdvance?.token == token else { return .applied }
+    private func isCurrent(_ walk: Walk) -> Bool {
+        runtime.activeScreens.contains(walk.screenKey)
+            && lastConfigurationIds[walk.screenKey] == walk.configurationId
+            && ids(for: walk.screenKey) == walk.entries
+            && runtime.settings(for: walk.screenKey) == walk.settings
+    }
+
+    private func continueAdvance(_ walk: Walk) -> WallpaperApplyDisposition {
+        let key = walk.screenKey
+        let reading = PlaylistClockReading(date: walk.now, calendar: calendar)
+        while walk.drawsLeft > 0 && walk.visited.count < walk.entries.count {
+            guard isCurrent(walk) else {
+                walk.completion(.cancelled(screenKey: key))
+                return .failed
+            }
+            walk.drawsLeft -= 1
+            let first = walk.beginning
+            walk.beginning = false
+            guard let index = first ? 0 : runtime.nextCandidate(screenKey: key, now: reading),
+                  walk.entries.indices.contains(index) else { break }
+            guard walk.visited.insert(index).inserted else { continue }
+            nextPendingToken &+= 1
+            let token = nextPendingToken
+            let pending = PendingAdvance(token: token, walk: walk, index: index, beginning: first)
+            pendingAdvance = pending
+            // Application can resolve a request inline (e.g. a synchronous mount failure).
+            // Drain these failures iteratively as well as ordinary .failed dispositions.
+            var returned = false
+            var immediate: WallpaperApplyResolution?
+            let disposition = walk.apply(walk.entries[index]) { [weak self] resolution in
+                if returned {
+                    self?.resolvePendingAdvance(token: token, resolution: resolution)
+                } else if immediate == nil {
+                    immediate = resolution
+                }
+            }
+            returned = true
+            if disposition == .pending && immediate == nil { return .pending }
+            let result = immediate ?? (disposition == .applied ? .applied : .failed)
+            guard pendingAdvance?.token == token else { return disposition }
             pendingAdvance = nil
-            commit(index: index, entryId: id, screenKey: screenKey, beginning: beginning, now: now)
-            completion(.applied(screenKey: screenKey, entryId: id))
-            return .applied
-        case .failed:
-            guard pendingAdvance?.token == token else { return .failed }
-            pendingAdvance = nil
-            return continueAdvance(screenKey: screenKey, now: now,
-                                   remainingAttempts: attempts - 1,
-                                   apply: apply, completion: completion)
+            if let outcome = finishAttempt(pending, result) { return outcome }
         }
+        delayRetry(screenKey: key, now: walk.now)
+        walk.completion(.exhausted(screenKey: key))
+        return .failed
+    }
+
+    /// nil means the next candidate in this walk should be attempted.
+    private func finishAttempt(_ pending: PendingAdvance,
+                               _ resolution: WallpaperApplyResolution) -> WallpaperApplyDisposition? {
+        let walk = pending.walk
+        let key = walk.screenKey
+        guard resolution != .cancelled, isCurrent(walk) else {
+            if pending.beginning { begunScreens.remove(key) }
+            walk.completion(.cancelled(screenKey: key))
+            return .failed
+        }
+        guard resolution == .applied else { return nil }
+        let id = walk.entries[pending.index]
+        commit(index: pending.index, entryId: id, screenKey: key, beginning: pending.beginning, now: walk.now)
+        walk.completion(.applied(screenKey: key, entryId: id))
+        return .applied
     }
 
     private func resolvePendingAdvance(token: UInt64, resolution: WallpaperApplyResolution) {
         guard let pending = pendingAdvance, pending.token == token else { return }
         pendingAdvance = nil
-        switch resolution {
-        case .applied:
-            // 목록이 pending 동안 편집됐다면 같은 index가 다른 항목을 뜻할 수 있다. 렌더러는
-            // 이미 성공했더라도 그 잘못된 index를 재생목록 상태로 확정하지 않는다.
-            let entries = ids(for: pending.screenKey)
-            guard entries.indices.contains(pending.index),
-                  entries[pending.index] == pending.entryId else {
-                pending.completion(.cancelled(screenKey: pending.screenKey))
-                return
-            }
-            commit(index: pending.index, entryId: pending.entryId, screenKey: pending.screenKey,
-                   beginning: pending.beginning, now: pending.now)
-            pending.completion(.applied(screenKey: pending.screenKey,
-                                        entryId: pending.entryId))
-        case .failed:
-            _ = continueAdvance(screenKey: pending.screenKey, now: pending.now,
-                                remainingAttempts: pending.remainingAttempts,
-                                apply: pending.apply, completion: pending.completion)
-        case .cancelled:
-            if pending.beginning { begunScreens.remove(pending.screenKey) }
-            pending.completion(.cancelled(screenKey: pending.screenKey))
-        }
+        if finishAttempt(pending, resolution) == nil { _ = continueAdvance(pending.walk) }
     }
 
     private func commit(index: Int, entryId: String, screenKey: String, beginning: Bool, now: Date) {
@@ -371,7 +384,12 @@ final class PlaylistDriver {
     /// 지금 상태를 파일에 쓴다. 종료 직전에 부른다.
     func persist(now: Date = Date()) {
         lastPersist = now
-        stateTime.save(runtime.elapsedByScreen, now: now)
+        if stateTime.save(runtime.elapsedByScreen, now: now) {
+            reportedPersistenceError = false
+        } else if !reportedPersistenceError {
+            reportedPersistenceError = true
+            onPersistenceFailure?()
+        }
     }
 
     private func persistIfDue(now: Date) {

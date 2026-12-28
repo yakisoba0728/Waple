@@ -42,6 +42,9 @@ final class DiscoverViewModel: ObservableObject {
     private var attemptedLoad = false
     /// 마지막으로 로드한 키. 키가 바뀌면(재발급/계정 변경) 낡은 레일을 버리고 재로드한다.
     private var loadedKey: String?
+    private var generation = UUID()
+    private var requests: [Int: UUID] = [:]
+    private var settled: [Int: RowState] = [:]
 
     init(client: WorkshopClient = .live(),
          keyProvider: @escaping () -> String? = { SteamAPIKeyStore.load() }) {
@@ -49,51 +52,58 @@ final class DiscoverViewModel: ObservableObject {
         self.keyProvider = keyProvider
     }
 
-    /// 탭 진입 시 로드(키 게이트 통과 후 호출된다). 4행 동시 — 행이 끝나는 대로 개별 갱신.
-    /// 같은 키로의 재진입은 스킵하되, 키가 바뀌었으면 낡은 레일을 비우고 재로드한다.
+    /// 키를 바꾸거나 다시 진입하면 이전 그룹 전체를 무효화한다. 개별 재시도는 해당 행만 교체한다.
     func loadIfNeeded() async {
+        guard !Task.isCancelled else { return }
         let key = keyProvider()
-        guard key != nil else { return }              // 키 없으면 로드 안 함(뷰가 이미 게이트)
         guard !attemptedLoad || key != loadedKey else { return }
-        rows = Self.rowSorts.map { Row(sort: $0) }    // 재로드 시 이전 결과 비우고 .loading 으로
+        let batch = UUID()
+        generation = batch
+        loadedKey = key
+        attemptedLoad = false
+        requests.removeAll()
+        settled.removeAll()
+        rows = Self.rowSorts.map { Row(sort: $0) }
+        guard let key else { return }
         await withTaskGroup(of: Void.self) { group in
             for index in rows.indices {
-                // 클로저에 `@MainActor` 를 다시 붙이지 않는다 — 이 클래스가 이미 `@MainActor` 라
-                // `loadRow` 자체가 메인 액터에서 돌고(await 로 홉), `self` 는 그 덕에 Sendable 이다.
-                // 명시 어노테이션을 붙이면 region-based isolation 검사기가 "이해하지 못하는 패턴"
-                // 이라며 진단을 내는데(컴파일러 한계), 지우면 의미는 그대로면서 그 진단이 사라진다.
-                group.addTask { await self.loadRow(at: index) }
+                requests[index] = batch
+                group.addTask { await self.loadRow(at: index, key: key, request: batch) }
             }
         }
-        // 탭 이탈 취소로 그룹이 조기 종료됐으면 시도로 세지 않는다 — 재진입 시 다시 로드돼야 한다.
-        guard !Task.isCancelled else { return }
-        attemptedLoad = true
-        loadedKey = key
+        guard batch == generation, !Task.isCancelled, key == keyProvider() else { return }
+        // URLSession 단독 취소로 결과가 없는 행도 탭 재진입 시 다시 불러온다.
+        attemptedLoad = settled.count == rows.count
     }
 
-    /// 실패 행 재시도.
     func reload(_ sort: WorkshopSort) async {
-        guard let index = rows.firstIndex(where: { $0.sort == sort }) else { return }
-        rows[index].state = .loading
-        await loadRow(at: index)
-    }
-
-    private func loadRow(at index: Int) async {
-        guard let key = keyProvider() else {
-            rows[index].state = .failed(NSLocalizedString("Steam Web API 키가 필요합니다.",
-                                                          comment: "레일 로드 중 키가 사라진 경우"))
+        guard !Task.isCancelled else { return }
+        guard let key = keyProvider(), key == loadedKey else {
+            await loadIfNeeded()
             return
         }
+        guard let index = rows.firstIndex(where: { $0.sort == sort }) else { return }
+        let request = UUID()
+        requests[index] = request
+        rows[index].state = .loading
+        await loadRow(at: index, key: key, request: request)
+    }
+
+    private func loadRow(at index: Int, key: String, request: UUID) async {
+        guard requests[index] == request, !Task.isCancelled else { return }
+        let result: RowState?
         do {
             let items = try await client.search(apiKey: key, page: 1, numPerPage: Self.rowItemCount,
                                                 searchText: "", sort: rows[index].sort)
-            rows[index].state = .loaded(items)
+            result = .loaded(items)
         } catch {
-            // 탭 이탈 등으로 .task 가 취소된 경우 — 실패가 아니므로 행을 .failed 로 굳히지 않는다.
-            if isCancellation(error) { return }
-            rows[index].state = .failed((error as? LocalizedError)?.errorDescription
-                                        ?? error.localizedDescription)
+            result = isCancellation(error) ? nil : .failed((error as? LocalizedError)?.errorDescription
+                                                          ?? error.localizedDescription)
         }
+        guard requests[index] == request, key == keyProvider() else { return }
+        requests[index] = nil
+        if let result, !Task.isCancelled { settled[index] = result }
+        rows[index].state = settled[index] ?? .loading
     }
 }
 

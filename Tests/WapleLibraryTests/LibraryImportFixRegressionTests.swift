@@ -262,4 +262,84 @@ final class LibraryImportFixRegressionTests: XCTestCase {
         XCTAssertEqual(store.entries.first(where: { $0.id == "X" })?.bookmark, Data("garbage".utf8),
                        "기존 엔트리는 보존돼야 한다")
     }
+
+    func testDelayedBatchCommitPreservesSelectionDeletionRatingAndConcurrentImport() throws {
+        let directory = base()
+        let seed = LibraryStore(baseDirectory: directory)
+        let oldFolder = try makeWallpaperFolder(id: "removed")
+        let old = try seed.importFolder(oldFolder)
+        let selected = try seed.importFolder(try makeWallpaperFolder(id: "selected"))
+        let retained = try seed.importFolder(try makeWallpaperFolder(id: "retained"))
+        seed.select(old.id)
+        let importFolder = try makeWallpaperFolder(id: "batch")
+        let otherFolder = try makeWallpaperFolder(id: "independent")
+        let held = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let once = DispatchSemaphore(value: 1)
+        defer { once.signal() }
+        let store = LibraryStore(baseDirectory: directory, stageIndex: { data, url in
+            if !Thread.isMainThread, once.wait(timeout: .now()) == .success {
+                held.signal()
+                if resume.wait(timeout: .now() + 10) == .timedOut {
+                    XCTFail("The UI could not edit the library while the index was being staged")
+                }
+            }
+            try data.write(to: url, options: .atomic)
+        })
+        let finished = expectation(description: "Background batch finished")
+        DispatchQueue.global().async {
+            XCTAssertEqual(store.importFolders([oldFolder, importFolder]).map(\.id), ["batch"],
+                           "A folder that was unregistered while its reimport was in progress must stay removed")
+            finished.fulfill()
+        }
+        defer { resume.signal() }
+        XCTAssertEqual(held.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(store.selectedId, old.id)
+        XCTAssertTrue(store.select(selected.id))
+        XCTAssertTrue(store.remove(id: old.id))
+        store.setRating(0.75, id: retained.id)
+        let other = try store.importFolder(otherFolder)
+        resume.signal()
+        wait(for: [finished], timeout: 10)
+
+        let restored = LibraryStore(baseDirectory: directory)
+        for current in [store, restored] {
+            XCTAssertEqual(current.entries.map(\.id), [selected.id, retained.id, other.id, "batch"])
+            XCTAssertEqual(current.selectedId, selected.id)
+            XCTAssertEqual(current.entries.first(where: { $0.id == retained.id })?.rating, 0.75)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["library.json"])
+    }
+
+    func testFailedStagingLeavesNoTemporaryIndexAndPreservesPreviousEntry() throws {
+        let directory = base()
+        let seed = LibraryStore(baseDirectory: directory)
+        let old = try seed.importFolder(try makeWallpaperFolder(id: "old"))
+        let store = LibraryStore(baseDirectory: directory, stageIndex: { data, url in
+            try data.write(to: url, options: .atomic)
+            throw CocoaError(.fileWriteOutOfSpace)
+        })
+        XCTAssertThrowsError(try store.importFoldersPersisting([try makeWallpaperFolder(id: "new")]))
+        XCTAssertEqual(store.entries, [old])
+        XCTAssertEqual(LibraryStore(baseDirectory: directory).entries, [old])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["library.json"])
+    }
+
+
+    func testQueuedFolderReimportCannotResurrectDeletedInstallationOrOverwriteItsReplacement() throws {
+        let directory = base()
+        let source = try makeWallpaperFolder(id: "remove")
+        let store = LibraryStore(baseDirectory: directory)
+        let first = try store.importFolder(source)
+        let queued = store.entries
+        XCTAssertTrue(store.remove(id: first.id))
+        XCTAssertTrue(try store.importFoldersPersisting([source], keepingRemovalsSince: queued).isEmpty)
+        XCTAssertTrue(store.entries.isEmpty)
+        let replacement = try store.importFolder(source)
+        XCTAssertNotEqual(first.installationID, replacement.installationID)
+        XCTAssertTrue(try store.importFoldersPersisting([source], keepingRemovalsSince: queued).isEmpty)
+        XCTAssertEqual(LibraryStore(baseDirectory: directory).entries, [replacement])
+        XCTAssertEqual(try store.importFoldersPersisting([source]).first?.installationID, replacement.installationID)
+    }
+
 }

@@ -9,7 +9,7 @@ import XCTest
 final class ShellNavigationTests: XCTestCase {
 
     private let everySelection: [LibrarySelection] = [
-        .all, .scene, .video, .web, .favorites, .folder("밤"), .discover, .workshopSearch,
+        .all, .scene, .video, .image, .web, .favorites, .folder("밤"), .discover, .workshopSearch,
     ]
 
     // MARK: - 표면
@@ -17,7 +17,7 @@ final class ShellNavigationTests: XCTestCase {
     func testOnlyWorkshopSelectionsLeaveTheLibrarySurface() {
         XCTAssertEqual(LibrarySection.surface(for: .discover), .discover)
         XCTAssertEqual(LibrarySection.surface(for: .workshopSearch), .workshopSearch)
-        for selection in [LibrarySelection.all, .scene, .video, .web, .favorites, .folder("밤")] {
+        for selection in [LibrarySelection.all, .scene, .video, .image, .web, .favorites, .folder("밤")] {
             XCTAssertEqual(LibrarySection.surface(for: selection), .library, "\(selection)")
         }
     }
@@ -28,9 +28,10 @@ final class ShellNavigationTests: XCTestCase {
         let base = ShellState()
         XCTAssertEqual(LibrarySection.applying(.scene, to: base).criteria.types, [.scene])
         XCTAssertEqual(LibrarySection.applying(.video, to: base).criteria.types, [.video])
+        XCTAssertEqual(LibrarySection.applying(.image, to: base).criteria.types, [.image])
         XCTAssertEqual(LibrarySection.applying(.web, to: base).criteria.types, [.web])
         XCTAssertEqual(LibrarySection.applying(.all, to: base).criteria.types, [],
-                       "'전체'는 유형 무필터다 — 세 유형을 다 켜는 것이 아니다")
+                       "'전체'는 유형 무필터다 — 네 유형을 다 켜는 것이 아니다")
     }
 
     func testFavoritesIsItsOwnAxis() {

@@ -752,7 +752,8 @@ final class AppLogicTests: XCTestCase {
             presetFolderURL: URL(fileURLWithPath: "/lib/\(seed)/preset", isDirectory: true),
             supportsAudioProcessing: true,
             playbackProperties: ["playbackfullscreen": "pause"]
-        ).with(userStateID: "installation-\(seed)")
+        ).with(presetResourceRoots: ["ov-\(seed)": URL(fileURLWithPath: "/lib/\(seed)", isDirectory: true)],
+               userStateID: "installation-\(seed)")
     }
 
     /// 필수 인자에는 빈값을, 기본값 있는 인자에는 아무것도 주지 않은 프로젝트.
