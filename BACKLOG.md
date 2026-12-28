@@ -1,5 +1,9 @@
 # Waple 백로그
 
+**2026-12-28 후속** — [통합 감사 기록](docs/audit-followup-2026-12-28.md)에 기능별 수정과
+검증 범위를 정리했다. [렌더러](docs/audit-render-followup.md)와
+[호환성 검사](docs/audit-compat-followup.md)의 실물 비교 결과도 함께 확인한다.
+
 **2026-11-05 후속:** 전체 감사 확정 51건의 구현과 독립 소스 리뷰를 마쳤다.
 항목별 수정·회귀 참조·통합 검증 상태는 [수정 기록](docs/audit-fixes-2026-11-05.md)에 둔다.
 현재 실행 하한은 `.github/workflows/ci.yml`의 census가 정본이며, 아래 숫자는 당시 기록이다.
