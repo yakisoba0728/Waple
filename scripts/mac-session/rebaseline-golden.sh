@@ -44,7 +44,7 @@ echo "이번 실행 출력: $OUT"
 cap() {
     echo "  $1 캡처…"
     launchctl asuser "$(id -u)" env WAPLE_REAL_PKGS="$ROOT/backgrounds" WAPLE_BASE_ASSETS="$ROOT/assets" \
-        "$BIN" --capture "$OUT" --label "$1" "$ROOT" 2>&1 | tail -4
+        "$BIN" --capture "$OUT" --label "$1" "$ROOT" --scripts 2>&1 | tail -4
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] || exit "$rc"
 }

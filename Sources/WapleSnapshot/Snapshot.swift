@@ -26,7 +26,7 @@ public struct SnapshotEntry: Codable, Equatable {
 
 /// 캡처 1회의 산출물 매니페스트. `entries` 는 프레임을 낸 씬,
 /// `empties` 는 마운트는 됐으나 픽셀이 없는 씬(비디오-백드 → AVFoundation 위임 등, 범위 밖),
-/// `failures` 는 마운트 자체가 스로우한 씬.
+/// 실패 목록은 프로젝트 메타데이터·마운트·썸네일 저장 오류까지 포함한다.
 public struct SnapshotManifest: Codable, Equatable {
     public var gitSHA: String
     public var label: String
@@ -37,6 +37,11 @@ public struct SnapshotManifest: Codable, Equatable {
     public var entries: [SnapshotEntry]
     public var empties: [String]
     public var failures: [String]
+    /// 구 매니페스트는 사유를 기록하지 않았다. 성공한 장면 ID는 entries에만 둔다.
+    public var failureReasons: [String: String]?
+    public var excludedProjects: [String: String]?
+    /// 필드 도입 전에는 항상 켜져 있었다. 매니페스트 자체가 스크립트 실행 권한을 주지는 않는다.
+    public var scriptsEnabled: Bool?
     /// F145: 캡처 당시 라이브로 존중되던 렌더 출력 변형 WAPLE_* 디버그 게이트 이름 목록(정렬됨,
     /// 없으면 빈 배열). 구 매니페스트(이 필드 도입 전)는 nil 로 디코드 — "기록 안 됨"과 "0개 활성"을
     /// 구분한다. runCompare 가 현재 활성 게이트와 대조해 베이스라인 오염 가능성을 경고하는 데 쓴다.
@@ -44,12 +49,17 @@ public struct SnapshotManifest: Codable, Equatable {
 
     public init(gitSHA: String, label: String, thumbWidth: Int, thumbHeight: Int,
                 captureTime: Float, createdAt: String, entries: [SnapshotEntry],
-                empties: [String], failures: [String], activeDebugGates: [String]? = nil) {
+                empties: [String], failures: [String], activeDebugGates: [String]? = nil,
+                failureReasons: [String: String]? = nil, excludedProjects: [String: String]? = nil,
+                scriptsEnabled: Bool? = nil) {
         self.gitSHA = gitSHA; self.label = label
         self.thumbWidth = thumbWidth; self.thumbHeight = thumbHeight
         self.captureTime = captureTime; self.createdAt = createdAt
         self.entries = entries; self.empties = empties; self.failures = failures
         self.activeDebugGates = activeDebugGates
+        self.failureReasons = failureReasons
+        self.excludedProjects = excludedProjects
+        self.scriptsEnabled = scriptsEnabled
     }
 
     public func encoded() throws -> Data {
@@ -125,14 +135,39 @@ public func passes(_ m: DiffMetrics, _ t: DiffThreshold) -> Bool {
 
 // MARK: - 캡처 시각 파싱
 
+/// 시간 순으로 0초부터 재생하는 30Hz 캡처의 입력 예산. 렌더러와의 일치는 CompatCore에서 검증한다.
+/// 관용 파서는 유효한 시각만 남기지만 CLI는 요청을 몰래 바꾸지 않도록 예산 초과를 별도 판정한다.
+public struct SnapshotCapturePlan: Sendable {
+    public static let maximumTime: Float = 600
+    public static let maximumFrameCount = 64
+    public let times: [Float]
+    public let exceedsBudget: Bool
+
+    public init(_ raw: String?, fallback: [Float]) {
+        var selected: [Float] = []
+        var excessive = false
+        func append(_ value: Float) {
+            guard value.isFinite, (0...Self.maximumTime).contains(value),
+                  selected.count < Self.maximumFrameCount else {
+                excessive = true
+                return
+            }
+            selected.append(value)
+        }
+        for token in (raw ?? "").split(separator: ",") {
+            if let value = Float(token.trimmingCharacters(in: .whitespacesAndNewlines)) { append(value) }
+        }
+        if selected.isEmpty { fallback.forEach(append) }
+        times = selected
+        exceedsBudget = excessive
+    }
+}
+
 /// "6.0,12,,abc, 30" 같은 콤마구분 캡처 시각(초) 문자열을 파싱. nil/공백/전부 무효면 fallback.
 /// 입력 순서를 보존(정렬 안 함) — 호출자가 필요하면 별도로 정렬. F2-puppet①: 애니메이션 시간의존
 /// 누적 결함(퍼펫 등)을 다중 시각 캡처로 재현하기 위한 WAPLE_CAPTURE_TIME 오버라이드 파싱 코어.
 public func parseCaptureTimes(_ raw: String?, fallback: [Float]) -> [Float] {
-    guard let raw, !raw.trimmingCharacters(in: .whitespaces).isEmpty else { return fallback }
-    let vals = raw.split(separator: ",").compactMap { Float($0.trimmingCharacters(in: .whitespaces)) }
-        .filter { $0.isFinite && $0 >= 0 }
-    return vals.isEmpty ? fallback : vals
+    SnapshotCapturePlan(raw, fallback: fallback).times
 }
 
 // MARK: - 해시 / luma

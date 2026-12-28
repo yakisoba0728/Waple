@@ -41,7 +41,7 @@ for run in A B; do
     echo "  run$run 캡처…"
     launchctl asuser "$(id -u)" env WAPLE_REAL_PKGS="$WAPLE_REAL_PKGS" \
         WAPLE_BASE_ASSETS="$WAPLE_BASE_ASSETS" \
-        swift run -c release WapleCompat --capture "$OUT" --label "run$run" "$ROOT" \
+        swift run -c release WapleCompat --capture "$OUT" --label "run$run" "$ROOT" --scripts \
         2>&1 | tail -4
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] || exit "$rc"

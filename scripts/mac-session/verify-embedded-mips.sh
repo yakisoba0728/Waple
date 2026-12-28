@@ -103,7 +103,7 @@ CAPTURE_ROOT=$(mktemp -d "$OUT/capture.XXXXXX") || exit 2
 LABEL="mips-$(git rev-parse --short HEAD)"
 launchctl asuser "$(id -u)" env WAPLE_REAL_PKGS="$WAPLE_REAL_PKGS" \
     WAPLE_BASE_ASSETS="$WAPLE_BASE_ASSETS" \
-    swift run -c release WapleCompat --capture "$CAPTURE_ROOT" --label "$LABEL" "$ROOT" \
+    swift run -c release WapleCompat --capture "$CAPTURE_ROOT" --label "$LABEL" "$ROOT" --scripts \
     2>&1 | tee "$CAPTURE_ROOT/capture.log" | tail -6
 CAPTURE_RC=${PIPESTATUS[0]}
 if [ "$CAPTURE_RC" -ne 0 ]; then
@@ -117,7 +117,7 @@ if [ -z "$PRE" ]; then
     echo "     커밋된 baseline-81098bb 는 **debug** 캡처다 — release 와는 코드 변경 없이도"
     echo "     30종이 어긋나므로 이 대조에 쓰면 항상 오탐이다."
     echo "     이렇게 떠서 WAPLE_PRE_BASELINE 으로 지정할 것:"
-    echo "       git stash && swift run -c release WapleCompat --capture ~/Downloads/waple-pre --label pre $ROOT && git stash pop"
+    echo "       git stash && swift run -c release WapleCompat --capture ~/Downloads/waple-pre --label pre $ROOT --scripts && git stash pop"
 else
 python3 - "$PRE" "$CAPTURE_ROOT/$LABEL" "$WAPLE_REAL_PKGS" <<'PY'
 import json, os, sys

@@ -8,6 +8,8 @@ struct WapleCompatCLI {
     var outputJSON = false
     var strict = false
     var deep = false
+    var scriptsEnabled = false
+    var requireComplete = false
     var only: String? = nil
     var decodeOggIn: String? = nil       // dev 하니스: ogg → 원시 float32 인터리브 PCM(stdout)
     var decodeNaive = false
@@ -36,6 +38,10 @@ struct WapleCompatCLI {
                 strict = true
             case "--deep":
                 deep = true
+            case "--scripts":
+                scriptsEnabled = true
+            case "--require-complete":
+                requireComplete = true
             case "--only":
                 only = try value(for: "--only")
             case "--decode-ogg":
@@ -98,6 +104,12 @@ struct WapleCompatCLI {
         // 종전 `!deep && profileOut == nil` 조건은 --deep+--capture+--only 처럼 deep 이 우선순위에서
         // 밀린 조합을 건너뛰었다(capture 가 실행되고 --only 는 무시되는데 무경고).
         let activeMode = active.first
+        if requireComplete, activeMode != "--capture", activeMode != "--compare" {
+            fputs("WapleCompat: --require-complete applies only to --capture and --compare.\n", stderr)
+        }
+        if scriptsEnabled, activeMode != "--capture", activeMode != "--compare", activeMode != "--profile" {
+            fputs("WapleCompat: --scripts applies only to --capture, --compare and --profile.\n", stderr)
+        }
         if let o = only, activeMode != "--deep", activeMode != "--profile" {
             fputs("WapleCompat: \u{26A0}\u{FE0F} --only \(o) 는 --deep 또는 --profile 모드에서만 적용됩니다 — 현재 모드(\(activeMode ?? "기본 스캔"))에서는 무시됩니다.\n", stderr)
         }
@@ -112,7 +124,8 @@ struct WapleCompatCLI {
             let root = NSString(string: pass.root).expandingTildeInPath
             let out = NSString(string: pass.out).expandingTildeInPath
             Foundation.exit(SnapshotPipeline.runSelfCheckPass(
-                root: root, outDir: URL(fileURLWithPath: out, isDirectory: true), sceneIDs: pass.sceneIDs))
+                root: root, outDir: URL(fileURLWithPath: out, isDirectory: true), sceneIDs: pass.sceneIDs,
+                scriptsEnabled: scriptsEnabled))
         }
         let root = NSString(string: rootPath).expandingTildeInPath
         warnIgnoredFlagCombinations()
@@ -132,15 +145,18 @@ struct WapleCompatCLI {
                 Foundation.exit(2)
             }
             let code = ProfilePipeline.runProfile(root: root, outDir: URL(fileURLWithPath: NSString(string: out).expandingTildeInPath),
-                                                  only: id, remount: remount, frameW: fw, frameH: fh)
+                                                  only: id, remount: remount, frameW: fw, frameH: fh,
+                                                  scriptsEnabled: scriptsEnabled)
             Foundation.exit(code)
         }
         if let out = captureOut {
-            let code = SnapshotPipeline.runCapture(root: root, outDir: URL(fileURLWithPath: NSString(string: out).expandingTildeInPath), label: label)
+            let code = SnapshotPipeline.runCapture(root: root, outDir: URL(fileURLWithPath: NSString(string: out).expandingTildeInPath),
+                                                   label: label, scriptsEnabled: scriptsEnabled, requireComplete: requireComplete)
             Foundation.exit(code)
         }
         if let baseline = compareBaseline {
-            let code = SnapshotPipeline.runCompare(root: root, baselineDir: URL(fileURLWithPath: NSString(string: baseline).expandingTildeInPath))
+            let code = SnapshotPipeline.runCompare(root: root, baselineDir: URL(fileURLWithPath: NSString(string: baseline).expandingTildeInPath),
+                                                   scriptsEnabled: scriptsEnabled, requireComplete: requireComplete)
             Foundation.exit(code)
         }
         if let inPath = decodeOggIn {
@@ -151,14 +167,13 @@ struct WapleCompatCLI {
             return
         }
         if deep {
-            let (report, unsupported, projectsFound) = DeepScan.run(rootPath: rootPath, only: only)
+            let (report, unsupported, projectsFound) = DeepScan.run(rootPath: rootPath, only: only, strict: strict)
             // 감사 V06: 프로젝트 0개(루트/--only 오지정)면 형제 모드 F520 가드와 동일하게 exit 2
             // — "0건 리포트 + exit 0" 의 CI false-green 차단.
             guard projectsFound else { Foundation.exit(2) }
             print(report)
             // F151: --deep 은 예전엔 항상 return→exit 0 이라 --strict 와 병행해도 실패를 절대 못 잡았다.
-            // 기본(비-deep) 스캔의 --strict 게이트(아래, blockedProjects>0 → exit 1)와 동일 취지로,
-            // 파싱 가능한 핵심 에셋 기준 미지원 프로젝트가 있으면 실패시킨다.
+            // Strict requires completed checks, including any pending shader compilation.
             if strict, unsupported > 0 {
                 Foundation.exit(1)
             }
@@ -216,7 +231,7 @@ struct WapleCompatCLI {
     }
 
     // F149: 종전엔 --json/--strict/경로만 안내해 --deep·--capture 등 대다수 서브모드가 은폐돼 있었다.
-    // 아래는 parse(arguments:) 가 실제로 처리하는 전 옵션(11개 + --help)을 나열한다.
+    // parse(arguments:)가 처리하는 공개 옵션을 나열한다.
     private func printUsage() {
         print("""
         Usage: WapleCompat [mode flags] [--json] [--strict] [wallpaper_dev_or_backgrounds_path]
@@ -224,8 +239,7 @@ struct WapleCompatCLI {
         Default mode: scans Wallpaper Engine project folders (WallpaperCompatibilityAnalyzer) and
         reports Waple compatibility risks. Default path: ~/Downloads/wallpaper_dev
 
-        Mode flags (mutually exclusive — priority order below, first given wins, rest are ignored
-        with a warning; each mode has its own exit code and is unaffected by --json/--strict):
+        Select one mode. If several are present, the first in the list below takes priority.
           --inventory <csv>       Write per-scene metadata CSV (parse-only, for sample selection).
           --vis-blast <csv>       W3-① C8 visibility-inheritance blast radius: per-scene count of
                                    layers/texts/particles newly marked hidden by the inheritance
@@ -243,11 +257,19 @@ struct WapleCompatCLI {
         Modifiers:
           --json                  Default-mode output as JSON instead of markdown.
           --strict                Default mode: exit 1 if any project is blocked (severity=error).
-                                   --deep mode: exit 1 if any project-level asset is unsupported.
-          --only <id>             Restrict to one scene ID (--deep and --profile only; ignored
-                                   elsewhere with a warning).
+                                   --deep mode: exit 1 on failed or unverified project checks,
+                                   including shaders, sound references and conversion availability.
+          --only <id>             Restrict --deep or --profile to one project folder name.
           --label <name>          --capture: baseline folder name (default: short git SHA).
                                    Must be one directory component; existing labels are never replaced.
+          --scripts               Enable SceneScript for trusted --capture, --compare or --profile inputs.
+                                   Default off. Older baselines used scripts and require this flag.
+                                   A setting mismatch stops comparison before mounting (exit 2).
+          --require-complete      Require all --capture scenes and self-checks or all --compare inputs.
+                                   Default coverage floor is 90%. Missing current self-checks always
+                                   invalidate comparisons. Two nondeterministic runs remain advisory.
+          WAPLE_CAPTURE_TIME      Environment override for snapshots, up to 64 comma-separated times
+                                   from 0 to 600 seconds (default 6). Over-budget requests exit 2.
           --remount               --profile: also measure a second (warm) in-process mount.
           --frame-res <WxH>       --profile: capture resolution (default 1920x1080).
           --naive                 --decode-ogg: use the naive (non-fast-IMDCT) decode path.

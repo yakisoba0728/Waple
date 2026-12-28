@@ -127,6 +127,34 @@ final class CompatCoreParityTests: XCTestCase {
                        "backgrounds 라는 이름의 프로젝트 폴더를 컨테이너로 오인하면 자기 자신이 사라진다")
     }
 
+    func testInventoryAndVisibilityDoNotMeasureAnOrphanedPackageWithInvalidMetadata() throws {
+        let root = makeRoot("BrokenMetadata")
+        let folder = writeProject(root.appendingPathComponent("bad"), "broken",
+                                  extra: ["scene.json": #"{"general":{},"objects":[]}"#])
+        XCTAssertNil(ProfilePipeline.mountPackage(folder))
+        XCTAssertEqual(ProfilePipeline.runInventory(root: root.path, outCSV: root.appendingPathComponent("inventory.csv")), 2)
+        XCTAssertEqual(ProfilePipeline.runVisBlast(root: root.path, outCSV: root.appendingPathComponent("vis.csv")), 2)
+        writeProject(root.appendingPathComponent("good"), #"{"type":"scene"}"#,
+                     extra: ["scene.json": #"{"general":{},"objects":[]}"#])
+        XCTAssertEqual(ProfilePipeline.runInventory(root: root.path, outCSV: root.appendingPathComponent("inventory.csv")), 0)
+        XCTAssertEqual(ProfilePipeline.runVisBlast(root: root.path, outCSV: root.appendingPathComponent("vis.csv")), 0)
+    }
+
+    func testVisibilityProbeRestoresCallerEnvironmentOnSuccessAndFailure() {
+        let root = makeRoot("Visibility")
+        let key = "WAPLE_VIS_INHERIT"
+        let old = ProcessInfo.processInfo.environment[key]
+        setenv(key, "0", 1)
+        defer { if let old { setenv(key, old, 1) } else { unsetenv(key) } }
+        for (index, body) in [#"{"general":{},"objects":[]}"#, "broken"].enumerated() {
+            let folder = writeProject(root.appendingPathComponent("subject\(index)"), #"{"type":"scene"}"#,
+                                      extra: ["scene.json": body])
+            XCTAssertEqual(ProfilePipeline.runVisBlast(root: folder.path, outCSV: root.appendingPathComponent("vis.csv")),
+                           index == 0 ? 0 : 2)
+            XCTAssertEqual(ProcessInfo.processInfo.environment[key], "0")
+        }
+    }
+
     /// 못 읽는 디렉터리는 **"프로젝트 0개" 와 다른 사건**이다. 정본은 던지고, DeepScan 은
     /// 자체 0건 가드가 있어 삼킨다 — 그 비대칭이 의도임을 못박는다(조용한 `[]` 가 CI 성공
     /// 오인의 고전적 경로다: F150/F151/F520 이 반복해서 막은 자리).
@@ -462,6 +490,19 @@ final class CompatCoreParityTests: XCTestCase {
 
         // 단일 씬 폴더 직접 지정(pkg) 도 종전대로.
         XCTAssertEqual(names(SnapshotPipeline.sceneFolders(root: packed.path)), [packed.lastPathComponent])
+    }
+
+    func testConventionalSceneSourcesRemainCandidatesAfterMetadataIsRemoved() throws {
+        let root = makeRoot("Orphans")
+        for (folder, source) in [("packed", "scene.pkg"), ("unpacked", "scene.json"), ("gif", "gifscene.json")] {
+            let url = sub(root, folder)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: url.appendingPathComponent(source))
+            XCTAssertEqual(names(SnapshotPipeline.sceneFolders(root: url.path)), [folder])
+        }
+        try FileManager.default.createDirectory(at: sub(root, "unrelated"), withIntermediateDirectories: true)
+        XCTAssertEqual(names(SnapshotPipeline.sceneFolders(root: root.path)), ["gif", "packed", "unpacked"])
+        XCTAssertEqual(names(SnapshotPipeline.sceneFolders(root: root.path, matchingIDs: ["unrelated"])), ["unrelated"])
     }
 
     // MARK: - ⑦ 자산 경로 해석 — 렌더러와 같은 봉쇄 규약

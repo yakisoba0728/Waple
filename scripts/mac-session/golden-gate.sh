@@ -89,11 +89,17 @@ fi
 echo "골든 게이트: $BASELINE  vs  현재 빌드 (git $(git rev-parse --short HEAD))"
 echo "  코퍼스: $SCENES ($(ls "$SCENES" 2>/dev/null | wc -l | tr -d ' ')개) · 공유 에셋: $WAPLE_BASE_ASSETS"
 
+# 커밋된 골든은 SceneScript 활성 상태로 캡처했다. 별도 기준선은 호출자가 직접 선택한다.
+case "${WAPLE_GOLDEN_SCRIPTS:-1}" in
+    1) SCRIPT_FLAG=--scripts ;;
+    0) SCRIPT_FLAG= ;;
+    *) echo "WAPLE_GOLDEN_SCRIPTS 값은 0 또는 1이어야 합니다." >&2; exit 2 ;;
+esac
 LOG="$OUT/compare.log"
 # macOS 는 GUI 로그인 세션 밖에서 Metal 을 주지 않는다 — SSH 실행 시 GPU 작업이 실패가 아니라
 # 조용히 스킵되므로 launchctl asuser 로 감싼다(spec/golden/snapshot/README.md 와 동일 규약).
 launchctl asuser "$(id -u)" env WAPLE_BASE_ASSETS="$WAPLE_BASE_ASSETS" \
-    swift run -c release WapleCompat --compare "$BASELINE" "$ROOT" > "$LOG" 2>&1
+    swift run -c release WapleCompat --compare "$BASELINE" "$ROOT" ${SCRIPT_FLAG:+"$SCRIPT_FLAG"} > "$LOG" 2>&1
 RC=$?
 
 # 씬별 마운트 로그가 수천 줄이라 판정에 필요한 부분만 올린다(전문은 $LOG).

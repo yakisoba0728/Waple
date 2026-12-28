@@ -28,14 +28,24 @@ VideoRenderer 위임이 다른 레이어를 그리지 않기 때문(전체화면
 
 ## CLI
 
+직접 실행하는 CLI는 기본적으로 SceneScript를 끈다. 스크립트를 사용하는 씬은 캡처와 비교 양쪽에 `--scripts`를 붙인다.
+기존 골든은 스크립트를 켜고 만들었다. 설정 필드가 없는 옛 기준선도 비교할 때 `--scripts`가 필요하다.
+`golden-gate.sh`와 `rebaseline-golden.sh`는 이 조건을 명시한다. 스크립트를 끈 별도 기준선을 비교할 때는
+`WAPLE_GOLDEN_SCRIPTS=0`으로 게이트를 실행한다.
+
 ```
 # 베이스라인 생성(자기-일관 셀프체크 포함 → 결정/비결정 자동 분류)
-WapleCompat --capture <outDir> [--label <name>] [<corpusRoot>]
+WapleCompat --capture <outDir> [--label <name>] [<corpusRoot>] [--scripts] [--require-complete]
 
 # 현재 빌드를 캡처해 베이스라인과 픽셀 diff (회귀 게이트)
-WapleCompat --compare <baselineDir> [<corpusRoot>]
+WapleCompat --compare <baselineDir> [<corpusRoot>] [--scripts] [--require-complete]
 ```
 
+- `--require-complete`를 붙이면 캡처 셀프체크와 비교 입력의 충족률 하한이 90%에서 100%로 올라간다.
+  전수 검증 시 캡처와 비교 양쪽에 지정한다. 픽셀 차이를 판정하는 허용 오차는 그대로다.
+- 캡처와 비교에서 대표 프레임의 RGB가 전부 검정 또는 흰색이면 장면 ID와 시각을 경고한다.
+  페이드 구간일 수 있어 종료 코드는 바꾸지 않는다. `WAPLE_CAPTURE_TIME`을 다른 시각으로
+  지정해 새 라벨로 캡처하면 같은 단색이 계속되는지 확인할 수 있다.
 - `<corpusRoot>` 기본값 `~/Downloads/wallpaper_dev`. 씬은 `<corpusRoot>/backgrounds/*/`
   중 `scene.pkg`|`gifscene.pkg` 를 가진 폴더.
 - `--label` 기본값 = cwd 의 git 단축 sha. 산출물은 `<outDir>/<label>/`.
@@ -43,7 +53,8 @@ WapleCompat --compare <baselineDir> [<corpusRoot>]
   **이미 있는 `<outDir>/<label>` 은 덮어쓰지 않고 종료코드 2로 거부한다.** 같은 커밋에서
   다시 캡처할 때도 새 `--label` 또는 새 출력 루트를 사용한다.
 - base-assets(공유 셰이더 `common.h`)는 `WAPLE_BASE_ASSETS` 또는 `<corpusRoot>/assets`.
-- 종료코드: `--compare` 는 **결정 씬 FAIL 또는 렌더→무픽셀 회귀**가 있으면 1, 아니면 0.
+- `--compare`는 **결정 씬 FAIL 또는 렌더→무픽셀 회귀**가 있으면 1,
+  스크립트 설정 불일치나 비교 입력 부족 등으로 판정할 수 없으면 2, 통과하면 0을 반환한다.
   `--capture` 는 마운트 실패가 있으면 1, 기존 라벨·출력 디렉터리 생성 실패·씬 0개·
   셀프체크 성립 하한 미달이면 2다. 자동화는 종료코드가 0일 때만 비교·기준선 설치로 진행한다.
 

@@ -158,7 +158,7 @@ if [ -z "$PRE" ]; then
     echo "  !! 구현 전 release 기준선이 없다. 이 대조는 성립하지 않는다."
     echo "     커밋된 baseline-81098bb 는 debug 라 release 캡처와 항상 30종이 어긋난다."
     echo "     구현 **전에** 아래를 떠 두고 WAPLE_PRE_RELEASE_BASELINE 으로 지정할 것:"
-    echo "       git stash && swift run -c release WapleCompat --capture <dir> --label pre-release <corpus>"
+    echo "       git stash && swift run -c release WapleCompat --capture <dir> --label pre-release <corpus> --scripts"
     echo "     차선책: 커밋된 release 기준선 spec/golden/snapshot/baseline-6f0bcf0 를"
     echo "       WAPLE_PRE_RELEASE_BASELINE 로 지정 — 단 축이 '구현 직전' 이 아님을 알고 쓸 것."
     echo "     (이번 실행은 아래 캡처만 남기고 대조는 건너뛴다)"
@@ -169,7 +169,7 @@ CAPTURE_ROOT=$(mktemp -d "$OUT/capture.XXXXXX") || exit 2
 LABEL="verify-$(git rev-parse --short HEAD)"
 launchctl asuser "$(id -u)" env WAPLE_REAL_PKGS="$WAPLE_REAL_PKGS" \
     WAPLE_BASE_ASSETS="$WAPLE_BASE_ASSETS" \
-    swift run -c release WapleCompat --capture "$CAPTURE_ROOT" --label "$LABEL" "$ROOT" \
+    swift run -c release WapleCompat --capture "$CAPTURE_ROOT" --label "$LABEL" "$ROOT" --scripts \
     2>&1 | tee "$CAPTURE_ROOT/capture.log" | tail -6
 CAPTURE_RC=${PIPESTATUS[0]}
 if [ "$CAPTURE_RC" -ne 0 ]; then

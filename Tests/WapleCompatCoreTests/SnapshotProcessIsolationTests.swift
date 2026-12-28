@@ -44,4 +44,26 @@ final class SnapshotProcessIsolationTests: XCTestCase {
         XCTAssertEqual(fields[3], output.path)
         XCTAssertEqual(Array(fields.dropFirst(4)), ["scene with spaces", "scene,comma"])
     }
+
+    func testExplicitScriptPermissionIsForwardedBeforeOpaqueSceneIDs() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("waple-snapshot-args-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let helper = dir.appendingPathComponent("args.sh")
+        try Data("""
+            #!/bin/sh
+            printf '%s\\n' "$@" > "$(dirname "$0")/args.txt"
+            """.utf8).write(to: helper)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        for enabled in [false, true] {
+            let status = try SnapshotPipeline.launchSelfCheckPass(
+                executableURL: helper, root: "corpus", outDir: dir, sceneIDs: ["--scripts"], scriptsEnabled: enabled)
+            XCTAssertEqual(status, 0)
+            let args = try String(contentsOf: dir.appendingPathComponent("args.txt"), encoding: .utf8)
+                .split(separator: "\n").map(String.init)
+            let prefix = enabled ? ["--scripts"] : []
+            XCTAssertEqual(args, prefix + ["--snapshot-self-check-pass", "corpus", dir.path, "--scripts"])
+        }
+    }
 }

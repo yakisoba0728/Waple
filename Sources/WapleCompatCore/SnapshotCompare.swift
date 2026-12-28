@@ -5,7 +5,8 @@ import WapleSnapshot
 /// --compare <baselineDir>: 현재 빌드를 두 프로세스에서 새로 캡처해 베이스라인 썸네일과 픽셀 diff.
 /// 베이스라인의 entries(픽셀 산출 씬)만 순회 — empties(비디오-백드 등 범위 밖)는 건너뛴다.
 /// 단, entry 였던 씬이 지금 empty/실패면 "렌더→무픽셀" 회귀로 잡는다.
-/// 임계: 결정 씬은 strict, 비결정 씬은 lax. 종료코드: 결정 FAIL 또는 렌더→무픽셀 회귀가 있으면 1.
+/// 양쪽에서 비결정을 실측한 경우만 관대 임계를 쓴다. 결정성 소실·엄격 판정 실패·무픽셀 회귀는 1,
+/// 설정 불일치·입력 부족·현재 셀프체크 누락은 2를 반환한다.
 extension SnapshotPipeline {
 
     struct CompareRow {
@@ -21,7 +22,9 @@ extension SnapshotPipeline {
     // 여기 지역 상수로 두면 테스트 타깃이 닿을 수 없어(WapleCompat 은 executableTarget)
     // SnapshotTests 가 수식을 베껴 자기 산수를 단언하는 상태가 된다. 그쪽 doc 참조.
 
-    public static func runCompare(root: String, baselineDir: URL) -> Int32 {
+    public static func runCompare(root: String, baselineDir: URL, scriptsEnabled: Bool = false,
+                                  requireComplete: Bool = false) -> Int32 {
+        guard validateCaptureSettings() else { return 2 }
         let start = Date()
         guard let mdata = try? Data(contentsOf: baselineDir.appendingPathComponent("manifest.json")),
               let baseline = try? SnapshotManifest.decode(mdata) else {
@@ -30,6 +33,29 @@ extension SnapshotPipeline {
         }
         guard !baseline.entries.isEmpty else {
             fputs("[snap] baseline has no entries — comparison unverified\n", stderr)
+            return 2
+        }
+        let requestedIDs = Set(baseline.entries.map(\.id))
+        guard requestedIDs.count == baseline.entries.count else {
+            fputs("[snap] duplicate baseline scene IDs — comparison coverage is ambiguous\n", stderr)
+            return 2
+        }
+        guard baseline.captureTime.isFinite, (0...SnapshotCapturePlan.maximumTime).contains(baseline.captureTime),
+              baseline.entries.allSatisfy({ $0.width == baseline.thumbWidth && $0.height == baseline.thumbHeight }) else {
+            fputs("[snap] invalid baseline capture time or inconsistent entry dimensions\n", stderr)
+            return 2
+        }
+        let unchecked = baseline.entries.filter { $0.selfMaxDiff < 0 }.map(\.id)
+        if !unchecked.isEmpty || !baseline.failures.isEmpty || !baseline.empties.isEmpty {
+            fputs("[snap] incomplete baseline: unchecked=\(unchecked), failed=\(baseline.failures), empty=\(baseline.empties)\n", stderr)
+            if requireComplete { return 2 }
+        }
+        // Old captures ran SceneScript unconditionally. Never infer consent from a manifest.
+        let baselineScripts = baseline.scriptsEnabled ?? true
+        guard baselineScripts == scriptsEnabled else {
+            let guidance = baselineScripts ? "repeat with --scripts for trusted projects" : "remove --scripts"
+            let source = baseline.scriptsEnabled == nil ? "legacy baseline" : "baseline"
+            fputs("[snap] SceneScript mismatch (\(source)=\(baselineScripts), current=\(scriptsEnabled)) — \(guidance)\n", stderr)
             return 2
         }
         // 썸네일 크기 불일치 = 구 베이스라인 — min-길이 쓰레기 비교(무증상 대량 오탐 FAIL) 대신 명시 에러.
@@ -61,8 +87,14 @@ extension SnapshotPipeline {
             fputs("[snap] ⚠️ 베이스라인에 activeDebugGates 기록 없음(전-F145 스키마) — 캡처 당시 게이트 상태를 알 수 없어 불일치 검사를 건너뜁니다.\n", stderr)
         }
         let baseThumbs = baselineDir.appendingPathComponent("thumbs", isDirectory: true)
-        let folders = sceneFolders(root: root, matchingIDs: Set(baseline.entries.map(\.id)))
-        let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.lastPathComponent, $0) })
+        let folders = sceneFolders(root: root, matchingIDs: requestedIDs)
+        var folderByID: [String: URL] = [:]
+        for folder in folders {
+            guard folderByID.updateValue(folder, forKey: folder.lastPathComponent) == nil else {
+                fputs("[snap] ambiguous corpus scene ID: \(folder.lastPathComponent)\n", stderr)
+                return 2
+            }
+        }
         let sceneIDs = baseline.entries.compactMap { entry -> String? in
             guard folderByID[entry.id] != nil,
                   FileManager.default.fileExists(atPath: baseThumbs.appendingPathComponent("\(entry.id).png").path)
@@ -86,7 +118,8 @@ extension SnapshotPipeline {
         if !sceneIDs.isEmpty {
             do {
                 let status = try launchSelfCheckPass(executableURL: URL(fileURLWithPath: helperPath).standardizedFileURL,
-                                                    root: root, outDir: selfCheckDir, sceneIDs: sceneIDs)
+                                                    root: root, outDir: selfCheckDir, sceneIDs: sceneIDs,
+                                                    scriptsEnabled: scriptsEnabled)
                 if status != 0 { fputs("[snap] current self-check helper exit \(status) — validating available frames\n", stderr) }
             } catch {
                 fputs("[snap] current self-check unavailable: \(error)\n", stderr)
@@ -98,21 +131,25 @@ extension SnapshotPipeline {
         var regressedToEmpty: [String] = []   // 베이스라인엔 픽셀이 있었는데 지금 무픽셀/실패
         var lostDeterminism: [String] = []
         var selfCheckMissing: [String] = []
-        var skippedMissing: [String] = []      // 현재 코퍼스에 없거나 썸네일 없음
+        var missingProjects: [String] = []
+        var missingThumbnails: [String] = []
 
         for entry in baseline.entries {
             autoreleasepool {
-                guard let folder = folderByID[entry.id],
-                      let base = pngToRGBA(baseThumbs.appendingPathComponent("\(entry.id).png"),
+                guard let folder = folderByID[entry.id] else {
+                    missingProjects.append(entry.id); return
+                }
+                guard let base = pngToRGBA(baseThumbs.appendingPathComponent("\(entry.id).png"),
                                            width: baseline.thumbWidth, height: baseline.thumbHeight) else {
-                    skippedMissing.append(entry.id); return
+                    missingThumbnails.append(entry.id); return
                 }
                 do {
                     let project = try ProjectJSONParser.parse(folderURL: folder)
                     guard project.type == .scene,
-                          case let .pixels(cur, _) = try captureFrame(project: project, into: tmp) else {
+                          case let .pixels(cur, _) = try captureFrame(project: project, into: tmp, scriptsEnabled: scriptsEnabled) else {
                         regressedToEmpty.append(entry.id); return
                     }
+                    warnIfSolidEndpoint(cur, id: entry.id)
                     guard let second = pngToRGBA(selfCheckDir.appendingPathComponent("\(entry.id).png"),
                                                  width: thumbW, height: thumbH) else {
                         selfCheckMissing.append(entry.id); return
@@ -121,7 +158,8 @@ extension SnapshotPipeline {
                     let currentDeterministic = passes(selfDiff, .selfConsistent)
                     if entry.deterministic && !currentDeterministic { lostDeterminism.append(entry.id) }
                     // Tighten when either capture is deterministic; a regression never earns lax treatment.
-                    let strict = entry.deterministic || currentDeterministic
+                    // A missing historical self-check (-1) is not evidence of nondeterminism.
+                    let strict = entry.deterministic || entry.selfMaxDiff < 0 || currentDeterministic
                     let m = diffRGBA(cur, base)
                     let verdict = goldenVerdict(m, baselineMeanLuma: entry.meanLuma, deterministic: strict)
                     rows.append(CompareRow(id: entry.id, metrics: m, deterministic: strict,
@@ -135,6 +173,13 @@ extension SnapshotPipeline {
         }
 
         // 보고
+        let skippedMissing = missingProjects.count + missingThumbnails.count
+        if !missingProjects.isEmpty {
+            fputs("[snap] missing corpus projects (\(missingProjects.count)): \(missingProjects.joined(separator: ", "))\n", stderr)
+        }
+        if !missingThumbnails.isEmpty {
+            fputs("[snap] missing or unreadable baseline thumbnails (\(missingThumbnails.count)): \(missingThumbnails.joined(separator: ", "))\n", stderr)
+        }
         let detFail = rows.filter { !$0.pass && $0.deterministic }
         let ndFail  = rows.filter { !$0.pass && !$0.deterministic }
         let passCount = rows.filter { $0.pass }.count
@@ -146,10 +191,11 @@ extension SnapshotPipeline {
         }
 
         print("""
-        [snap compare] baseline \(baseline.label) (git \(baseline.gitSHA)) vs 현재 빌드
+        [snap compare] baseline \(baseline.label) (git \(baseline.gitSHA)) vs 현재 빌드  SceneScript=\(scriptsEnabled ? "on" : "off")
           compared=\(rows.count)  PASS=\(passCount)  FAIL(결정)=\(detFail.count)  FAIL(비결정)=\(ndFail.count)
           렌더→무픽셀 회귀=\(regressedToEmpty.count)\(regressedToEmpty.isEmpty ? "" : " " + regressedToEmpty.prefix(12).joined(separator: ","))
-          skip(코퍼스/썸네일 없음)=\(skippedMissing.count)  baseline-empties(범위 밖, 미비교)=\(baseline.empties.count)
+          skip(코퍼스/썸네일 없음)=\(skippedMissing)  baseline-empties(범위 밖, 미비교)=\(baseline.empties.count)
+          pixel comparisons=\(rows.count)/\(baseline.entries.count)  required availability=\(requireComplete ? 100 : 90)%
           결정성 소실=\(lostDeterminism.count)\(lostDeterminism.isEmpty ? "" : " " + lostDeterminism.joined(separator: ","))
           현재 셀프체크 누락=\(selfCheckMissing.count)
           elapsed=\(String(format: "%.1f", dt))s
@@ -188,14 +234,13 @@ extension SnapshotPipeline {
         // (원 발견의 "사람을 반대 방향으로 보낸다" 는 그만큼 과장이라 r3 §4.2 가 하향 정정했다).
         // 순서를 뒤집지 않는 이유: 모집단이 반쯤 유실된 상태의 회귀 목록은 그 자체가 신뢰할 수
         // 없어서, 먼저 환경을 고치라고 말하는 쪽이 옳다.
-        let minComparedPercent = 90
-        let available = baseline.entries.count - skippedMissing.count
+        let minComparedPercent = requireComplete ? 100 : 90
+        let available = baseline.entries.count - skippedMissing
         if available * 100 < baseline.entries.count * minComparedPercent {
             let pct = available * 100 / baseline.entries.count
             fputs("[snap] ⚠️ available=\(available)/\(baseline.entries.count) (\(pct)%) — "
                   + "하한 \(minComparedPercent)% 미만. 베이스라인 씬이 현재 코퍼스/썸네일에서 "
-                  + "대량 누락됐다 — 이 상태의 '무회귀' 는 의미가 없다. "
-                  + "root 지정 확인: \(root) (skip=\(skippedMissing.count))\n", stderr)
+                  + "누락됐다. root 지정 확인: \(root) (skip=\(skippedMissing))\n", stderr)
             return 2
         }
         if !selfCheckMissing.isEmpty {

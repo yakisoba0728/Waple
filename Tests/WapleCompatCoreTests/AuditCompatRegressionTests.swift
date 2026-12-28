@@ -1,8 +1,16 @@
 import XCTest
 @testable import WapleCompatCore
 import WapleCore
+import WapleRender
+import WapleSnapshot
 
 final class AuditCompatRegressionTests: XCTestCase {
+    func testCaptureBudgetAgreesWithOffscreenRenderer() {
+        XCTAssertEqual(SnapshotCapturePlan.maximumTime, OffscreenCapture.maximumSceneTime)
+        XCTAssertEqual(SnapshotCapturePlan.maximumFrameCount, OffscreenCapture.maximumSceneFrameCount)
+        XCTAssertTrue(SnapshotPipeline.validFrameSize(width: 7680, height: 4320))
+    }
+
     private func temporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("waple-compat-audit-\(UUID().uuidString)", isDirectory: true)
@@ -131,7 +139,8 @@ final class AuditCompatRegressionTests: XCTestCase {
     }
 
     func testProfileCaptureRejectsInvalidDimensionsBeforeCallingRenderer() {
-        for (width, height) in [(0, 100), (100, 0), (-1, 100), (Int.max, Int.max)] {
+        for (width, height) in [(0, 100), (100, 0), (-1, 100), (Int.max, Int.max),
+                                (Int.max / 4, 1), (1, 1_000_000), (16_384, 16_384)] {
             var captured = false
             XCTAssertThrowsError(try ProfilePipeline.measureCapture(width: width, height: height, capture: {
                 captured = true

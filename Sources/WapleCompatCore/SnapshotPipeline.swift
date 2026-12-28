@@ -19,17 +19,41 @@ public enum SnapshotPipeline {
     // 고정 캡처 조건(변경 시 베이스라인 재생성 필요).
     // WAPLE_THUMB_W/H: 골든 대비 고해상 단건 캘리브 캡처용 오버라이드(예: HDR bloom #22 — 256×144 는
     // 글로우 반경/강도 판독 불가). 스냅샷 비교는 크기 불일치를 즉시 명시 오류로 거른다(SnapshotCompare).
-    static let thumbW = ProcessInfo.processInfo.environment["WAPLE_THUMB_W"].flatMap(Int.init) ?? 256
-    static let thumbH = ProcessInfo.processInfo.environment["WAPLE_THUMB_H"].flatMap(Int.init) ?? 144
-    static let captureT: Float = 6.0   // 인트로 페이드가 끝난 정상상태(GT 규약과 동일)
+    private static func dimension(_ key: String, fallback: Int) -> Int {
+        guard let raw = ProcessInfo.processInfo.environment[key] else { return fallback }
+        // A supplied but malformed dimension must reach the size validator.
+        return Int(raw) ?? 0
+    }
+    static let thumbW = dimension("WAPLE_THUMB_W", fallback: OffscreenCapture.sceneWidth)
+    static let thumbH = dimension("WAPLE_THUMB_H", fallback: OffscreenCapture.sceneHeight)
+    static let captureT = OffscreenCapture.sceneTime   // 인트로 페이드가 끝난 정상상태(GT 규약과 동일)
     /// F2-puppet①: 애니메이션 시간의존 누적 결함(퍼펫 등)은 t=6.0 단일 프레임으로 노출되지 않는다.
     /// WAPLE_CAPTURE_TIME=<초>(콤마구분 복수 가능, 예 "0,2,6,12,30")로 캡처 시각을 오버라이드할 수 있게
     /// 확장 — 미설정 시 [captureT] 그대로라 코퍼스 --capture/--compare(베이스라인)는 무회귀. 다중 시각을
     /// 지정하면 captureFrame() 이 한 마운트에서 전부 렌더하고, runCapture() 가 captureT 에 대응하는
     /// 프레임만 기존 <id>.png 캐논 썸네일/매니페스트 entry 로 쓰며 나머지는 진단용 <id>_t<초>.png 로
     /// thumbs/ 옆에 남긴다(매니페스트 스키마 불변 — SnapshotEntry/SnapshotManifest 필드 추가 없음).
-    static let captureTimes: [Float] = parseCaptureTimes(
+    private static let capturePlan = SnapshotCapturePlan(
         ProcessInfo.processInfo.environment["WAPLE_CAPTURE_TIME"], fallback: [captureT])
+    static let captureTimes = capturePlan.times
+
+    /// 8K UHD까지 수용하되 한 RGBA 버퍼가 128 MiB를 넘지 않게 한다. 곱하기 전에 경계를 검사한다.
+    static func validFrameSize(width: Int, height: Int) -> Bool {
+        OffscreenCapture.validSize(width: width, height: height)
+    }
+
+    static func validateCaptureSettings() -> Bool {
+        guard !capturePlan.exceedsBudget, OffscreenCapture.validTimes(captureTimes) else {
+            fputs("[snap] WAPLE_CAPTURE_TIME requires at most \(SnapshotCapturePlan.maximumFrameCount) finite times in 0...\(SnapshotCapturePlan.maximumTime) seconds\n", stderr)
+            return false
+        }
+        guard validFrameSize(width: thumbW, height: thumbH) else {
+            fputs("[snap] invalid WAPLE_THUMB_W/H: \(thumbW)x\(thumbH) (1...16384 per axis, at most 33554432 pixels)\n", stderr)
+            return false
+        }
+        return true
+    }
+
     /// 캐논(매니페스트 entry/self-check/해시 대상) 캡처 시각 — captureTimes 에 captureT 가 포함되면 그것,
     /// 아니면(명시적으로 6.0 을 뺀 진단 실행) 첫 값으로 폴백. 기본 경로(오버라이드 없음)에선 항상 captureT.
     static let primaryCaptureTime: Float = captureTimes.contains(captureT) ? captureT : (captureTimes.first ?? captureT)
@@ -60,6 +84,20 @@ public enum SnapshotPipeline {
 
     enum Frame { case pixels([UInt8], png: URL); case empty }
 
+    // A repeatable black or white frame may still be an intentional transition.
+    static func solidEndpoint(_ rgba: [UInt8]) -> String? {
+        guard let level = rgba.first, level == 0 || level == 255, rgba.count.isMultiple(of: 4) else { return nil }
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            if rgba[i] != level || rgba[i + 1] != level || rgba[i + 2] != level { return nil }
+        }
+        return level == 0 ? "black" : "white"
+    }
+
+    static func warnIfSolidEndpoint(_ rgba: [UInt8], id: String) {
+        guard let color = solidEndpoint(rgba) else { return }
+        fputs("[snap] ⚠️ \(id) at \(primaryCaptureTime)s: solid \(color) frame. Check another capture time.\n", stderr)
+    }
+
     /// `--capture` 셀프체크 전용 내부 모드. 공개 CLI 표면이 아니라 부모 프로세스가 같은
     /// WapleCompat 실행파일을 한 번 더 띄울 때만 사용한다.
     static let selfCheckPassFlag = "--snapshot-self-check-pass"
@@ -77,44 +115,69 @@ public enum SnapshotPipeline {
     /// 설치본·동봉 도달 0건(두 트리에 `backgrounds` 라는 이름의 프로젝트 폴더가 없다) —
     /// 그래서 주석과 코드가 갈린 채로 남아 있었다. 이제 **사본을 지우고 형제 함수를 부른다.**
     static func sceneContainer(root: String) -> URL {
-        WallpaperCompatibilityAnalyzer.projectContainerURL(for: URL(fileURLWithPath: root))
+        WallpaperCompatibilityAnalyzer.projectContainerURL(for: URL(fileURLWithPath: NSString(string: root).expandingTildeInPath))
     }
 
-    /// 캡처 대상 씬 폴더 열거.
-    ///
-    /// The same project.json scene selection applies to packed, unpacked and mixed corpora.
-    /// Legacy package-only folders remain visible so malformed projects are reported as failures.
+    struct SceneDiscovery {
+        var folders: [URL] = []
+        var excludedProjects: [String: String] = [:]
+    }
+
     static func sceneFolders(root: String, matchingIDs: Set<String>? = nil) -> [URL] {
+        discoverScenes(root: root, matchingIDs: matchingIDs).folders
+    }
+
+    /// Readable metadata decides the type, even when a video has a stale scene.pkg.
+    /// When the type cannot be read, keep recognizable scene sources for the failure log.
+    static func discoverScenes(root: String, matchingIDs: Set<String>? = nil) -> SceneDiscovery {
         let base = sceneContainer(root: root)
         let fm = FileManager.default
-        func isLegacyScene(_ url: URL) -> Bool {
-            fm.fileExists(atPath: url.appendingPathComponent("scene.pkg").path)
-                || fm.fileExists(atPath: url.appendingPathComponent("gifscene.pkg").path)
+        func hasMetadata(_ url: URL) -> Bool {
+            fm.fileExists(atPath: url.appendingPathComponent("project.json").path)
         }
-        if fm.fileExists(atPath: base.appendingPathComponent("project.json").path) {
-            return declaredSceneFolders(container: base, matchingIDs: matchingIDs)
+        func hasSceneSource(_ url: URL) -> Bool {
+            ScenePackage.legacyPackageURL(in: url) != nil || ["scene.json", "gifscene.json"].contains { name in
+                guard let file = WallpaperPathSecurity.containedFileURL(name, root: url) else { return false }
+                return (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }
         }
-        if isLegacyScene(base) {
-            return matchingIDs?.contains(base.lastPathComponent) == false ? [] : [base]
-        }
-        let items = (try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []
-        let declared = declaredSceneFolders(container: base, matchingIDs: matchingIDs)
-        let legacy = items.filter {
-            matchingIDs?.contains($0.lastPathComponent) != false
-                && isLegacyScene($0) && !fm.fileExists(atPath: $0.appendingPathComponent("project.json").path)
-        }
-        return (declared + legacy).sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
 
-    /// Scene projects declared by project.json, including extension-based type inference.
-    static func declaredSceneFolders(container: URL, matchingIDs: Set<String>?) -> [URL] {
-        let folders = (try? WallpaperCompatibilityAnalyzer.projectFolders(in: container)) ?? []
-        return folders.filter { folder in
-            // Known baseline IDs must still be checked when their current project is malformed or has changed type.
-            if let matchingIDs { return matchingIDs.contains(folder.lastPathComponent) }
-            guard let raw = try? ProjectJSONParser.readObject(in: folder) else { return false }
-            return ProjectJSONParser.parse(json: raw, folderURL: folder).type == .scene
+        var folders: [URL]
+        if hasMetadata(base) || hasSceneSource(base) {
+            folders = [base]
+        } else {
+            folders = (try? WallpaperCompatibilityAnalyzer.projectFolders(in: base)) ?? []
+            let children = (try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: [.isDirectoryKey],
+                                                        options: [.skipsHiddenFiles])) ?? []
+            // A known project's folder still exists after losing its metadata. Comparing it
+            // must report a regression, even if there are no remaining scene files.
+            for child in children where matchingIDs?.contains(child.lastPathComponent) != false {
+                guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                      !hasMetadata(child) else { continue }
+                if matchingIDs != nil || hasSceneSource(child) {
+                    folders.append(child)
+                }
+            }
         }
+        var discovery = SceneDiscovery()
+        for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let id = folder.lastPathComponent
+            if let matchingIDs {
+                // A changed type or unreadable project is a regression for an existing entry.
+                if matchingIDs.contains(id) { discovery.folders.append(folder) }
+                continue
+            }
+            do {
+                let raw = try ProjectJSONParser.readObject(in: folder)
+                let project = ProjectJSONParser.parse(json: raw, folderURL: folder)
+                if project.type == .scene { discovery.folders.append(folder) }
+                else { discovery.excludedProjects[id] = "type=\(project.type.storageString)" }
+            } catch {
+                if hasSceneSource(folder) { discovery.folders.append(folder) }
+                else { discovery.excludedProjects[id] = "project.json: \(error), no recognizable scene source" }
+            }
+        }
+        return discovery
     }
 
     // MARK: 단일 캡처(마운트 → 고정조건 렌더 → 256×144 PNG)
@@ -123,7 +186,7 @@ public enum SnapshotPipeline {
     /// 마운트 스로우는 호출자로 전파(→ failures 버킷). captureTimes 가 복수면 한 마운트에서 전부 렌더해
     /// tmp 에 frame_t<초>.png 로 남기고(진단용, runCapture 가 골라 복사), 반환값은 항상 primaryCaptureTime
     /// 프레임 하나 — 기본 경로(오버라이드 없음)에선 종전과 완전히 동일한 단일 프레임 캡처.
-    static func captureFrame(project: WallpaperProject, into tmp: URL) throws -> Frame {
+    static func captureFrame(project: WallpaperProject, into tmp: URL, scriptsEnabled: Bool = false) throws -> Frame {
         // F2-puppet①: tmp 는 runCapture 호출 전체(전 씬 + self-check 2차 캡처)에 걸쳐 재사용되는 PID-스코프
         // 고정 경로 — 이번 호출이 특정 시각의 프레임을 못 내면(writeFramePNG 실패) 그 파일명 자리에 "이전
         // 씬/이전 호출"이 남긴 동명 PNG가 그대로 남아 있을 수 있다. 매 호출 시작에 이번에 요청한 시각들의
@@ -134,7 +197,7 @@ public enum SnapshotPipeline {
         }
         let urls = try MainActor.assumeIsolated {
             try OffscreenCapture.scene(project: project, width: thumbW, height: thumbH,
-                                       times: captureTimes, toDir: tmp)
+                                       times: captureTimes, toDir: tmp, scriptsEnabled: scriptsEnabled)
         }
         let primaryName = OffscreenCapture.frameFileName(for: primaryCaptureTime, among: captureTimes)
         guard let png = urls.first(where: { $0.lastPathComponent == primaryName }),
@@ -147,7 +210,8 @@ public enum SnapshotPipeline {
     /// 않고 stderr 경고 — diff 수학 자체는 항상 같은 길이 배열끼리 비교해야 하므로 리샘플은 유지하되
     /// 불일치 사실만 드러낸다(호출자는 이미 매니페스트 크기로 요청해 정상 caso 는 항상 일치).
     static func pngToRGBA(_ url: URL, width: Int, height: Int) -> [UInt8]? {
-        guard let img = NSImage(contentsOf: url),
+        guard validFrameSize(width: width, height: height),
+              let img = NSImage(contentsOf: url),
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
         if cg.width != width || cg.height != height {
             fputs("[snap] ⚠️ PNG 실제 크기(\(cg.width)x\(cg.height)) ≠ 요청 크기(\(width)x\(height)) — \(url.lastPathComponent), 강제 리스케일해 비교합니다\n", stderr)
@@ -188,10 +252,11 @@ public enum SnapshotPipeline {
     /// 앱 수명주기 안에서 도는 자리(`AppDelegate`)에는 같은 논리가 성립하지 않는다 — 그쪽은
     /// 이 레인 소유가 아니라 보고서로 넘긴다.
     static func launchSelfCheckPass(executableURL: URL, root: String, outDir: URL,
-                                    sceneIDs: [String] = []) throws -> Int32 {
+                                    sceneIDs: [String] = [], scriptsEnabled: Bool = false) throws -> Int32 {
         let process = Process()
         process.executableURL = executableURL
-        process.arguments = [selfCheckPassFlag, root, outDir.path] + sceneIDs
+        // The helper consumes everything after the two paths as literal scene IDs.
+        process.arguments = (scriptsEnabled ? ["--scripts"] : []) + [selfCheckPassFlag, root, outDir.path] + sceneIDs
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
@@ -203,7 +268,9 @@ public enum SnapshotPipeline {
 
     /// 부모 `runCapture`가 결정성 판정에 사용할 독립 캡처 한 벌을 만든다.
     /// 장면마다 프로세스를 띄우지 않고 한 helper 프로세스가 정렬된 코퍼스를 한 번 순회한다.
-    public static func runSelfCheckPass(root: String, outDir: URL, sceneIDs: [String] = []) -> Int32 {
+    public static func runSelfCheckPass(root: String, outDir: URL, sceneIDs: [String] = [],
+                                        scriptsEnabled: Bool = false) -> Int32 {
+        guard validateCaptureSettings() else { return 2 }
         let fm = FileManager.default
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
             "waple_snap_self_\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
@@ -227,12 +294,20 @@ public enum SnapshotPipeline {
 
         var failures: [String] = []
         var empties: [String] = []
+        if !sceneIDs.isEmpty {
+            let missing = Set(sceneIDs).subtracting(folders.map(\.lastPathComponent)).sorted()
+            if !missing.isEmpty {
+                failures.append(contentsOf: missing)
+                fputs("[snap self-check] missing projects: \(missing.joined(separator: ","))\n", stderr)
+            }
+        }
         for folder in folders {
             let id = folder.lastPathComponent
             autoreleasepool {
                 do {
                     let project = try ProjectJSONParser.parse(folderURL: folder)
-                    guard case let .pixels(_, png) = try captureFrame(project: project, into: tmp) else {
+                    guard project.type == .scene,
+                          case let .pixels(_, png) = try captureFrame(project: project, into: tmp, scriptsEnabled: scriptsEnabled) else {
                         empties.append(id)
                         return
                     }
@@ -265,7 +340,9 @@ public enum SnapshotPipeline {
         return destination
     }
 
-    public static func runCapture(root: String, outDir: URL, label: String?) -> Int32 {
+    public static func runCapture(root: String, outDir: URL, label: String?, scriptsEnabled: Bool = false,
+                                  requireComplete: Bool = false) -> Int32 {
+        guard validateCaptureSettings() else { return 2 }
         let start = Date()
         let sha = gitSHA()
         let lbl = label ?? sha
@@ -291,34 +368,39 @@ public enum SnapshotPipeline {
         let restore = pinRenderSettings(root: root)
         defer { restore() }
 
-        let folders = sceneFolders(root: root)
+        let discovery = discoverScenes(root: root)
+        let folders = discovery.folders
         // F520: 루트 오지정(backgrounds/단일 씬 폴더 미지정, 경로 오타 등)으로 씬 0개면 빈 매니페스트를
         // 쓰고 exit 0 → CI 가 성공으로 오인(F150/F151 이 막은 바로 그 류). 경고 후 비정상 종료.
-        guard !folders.isEmpty else {
+        if folders.isEmpty {
             fputs("[snap] ⚠️ 씬 0개 — root 가 개발 루트/backgrounds/단일 씬 폴더 중 하나인지 확인: \(root)\n", stderr)
-            return 2
+            // Preserve an explicit reason even when every discovered project was excluded.
+            if discovery.excludedProjects.isEmpty { return 2 }
         }
 
         // 결정성 셀프체크는 반드시 새 프로세스에서 캡처한다. 같은 프로세스 재마운트는
         // 프로세스별 RNG/해시 시드와 정적 캐시를 공유해 실행 간 차이를 검출하지 못한다.
         let selfCheckDir = tmp.appendingPathComponent("self-check", isDirectory: true)
-        try? fm.removeItem(at: selfCheckDir)
-        try? fm.createDirectory(at: selfCheckDir, withIntermediateDirectories: true)
-        let helperPath = ProcessInfo.processInfo.environment["WAPLE_SNAPSHOT_HELPER"]
-            ?? CommandLine.arguments[0]
-        do {
-            let status = try launchSelfCheckPass(
-                executableURL: URL(fileURLWithPath: helperPath).standardizedFileURL,
-                root: root,
-                outDir: selfCheckDir)
-            if status != 0 {
-                fputs("[snap] ⚠️ 별도 프로세스 셀프체크 패스 exit \(status) — 산출된 프레임만 판정에 사용합니다\n", stderr)
+        if !folders.isEmpty {
+            try? fm.removeItem(at: selfCheckDir)
+            try? fm.createDirectory(at: selfCheckDir, withIntermediateDirectories: true)
+            let helperPath = ProcessInfo.processInfo.environment["WAPLE_SNAPSHOT_HELPER"]
+                ?? CommandLine.arguments[0]
+            do {
+                let status = try launchSelfCheckPass(
+                    executableURL: URL(fileURLWithPath: helperPath).standardizedFileURL,
+                    root: root,
+                    outDir: selfCheckDir, scriptsEnabled: scriptsEnabled)
+                if status != 0 {
+                    fputs("[snap] ⚠️ 별도 프로세스 셀프체크 패스 exit \(status) — 산출된 프레임만 판정에 사용합니다\n", stderr)
+                }
+            } catch {
+                // 독립 캡처를 못 했다면 결정적이라고 낙관하지 않는 보수적 방향이다.
+                fputs("[snap] ⚠️ 별도 프로세스 셀프체크 시작 실패: \(error)\n", stderr)
             }
-        } catch {
-            // 독립 캡처를 못 했다면 결정적이라고 낙관하지 않는 보수적 방향이다.
-            fputs("[snap] ⚠️ 별도 프로세스 셀프체크 시작 실패: \(error)\n", stderr)
         }
-        var entries: [SnapshotEntry] = [], empties: [String] = [], failures: [String] = []
+        var entries: [SnapshotEntry] = [], empties: [String] = []
+        var failureReasons: [String: String] = [:]
         var nonDet: [String] = []
         let canonicalNames = Set(folders.map { "\($0.lastPathComponent).png" })
         // H13(2026-09-01): 셀프체크 2차 캡처가 실제로 픽셀을 낸 씬 수. 아래 하한의 모집단이다.
@@ -329,14 +411,15 @@ public enum SnapshotPipeline {
             autoreleasepool {
                 do {
                     let project = try ProjectJSONParser.parse(folderURL: folder)
-                    guard case let .pixels(rgba1, png1) = try captureFrame(project: project, into: tmp) else {
+                    guard case let .pixels(rgba1, png1) = try captureFrame(project: project, into: tmp, scriptsEnabled: scriptsEnabled) else {
                         empties.append(id); return
                     }
+                    warnIfSolidEndpoint(rgba1, id: id)
                     // 썸네일 복사는 2차 캡처 전에 — 캡처 파일명이 고정(frame_t6.0.png)이라 셀프체크가
                     // png1 을 덮어쓰면 썸네일(2차)과 manifest hash/meanLuma(1차 rgba1)가 영구 불일치.
                     do { try fm.copyItem(at: png1, to: thumbs.appendingPathComponent("\(id).png")) }
                     catch {
-                        failures.append(id)
+                        failureReasons[id] = "thumbnail: \(error)"
                         fputs("[snap] 썸네일 복사 실패 \(id): \(error)\n", stderr)
                         return
                     }
@@ -386,17 +469,20 @@ public enum SnapshotPipeline {
                                                  hash: fnv1a(rgba1), meanLuma: meanLuma(rgba: rgba1),
                                                  deterministic: deterministic, selfMaxDiff: selfMax, note: note))
                 } catch {
-                    failures.append(id)
-                    fputs("[snap] mount FAILED \(id): \(error)\n", stderr)
+                    let stage = error is ProjectParseError ? "project.json" : "mount"
+                    failureReasons[id] = "\(stage): \(error)"
+                    fputs("[snap] \(stage) FAILED \(id): \(error)\n", stderr)
                 }
             }
         }
 
+        let failures = failureReasons.keys.sorted()
         let manifest = SnapshotManifest(
             gitSHA: sha, label: lbl, thumbWidth: thumbW, thumbHeight: thumbH,
             captureTime: primaryCaptureTime, createdAt: ISO8601DateFormatter().string(from: Date()),
-            entries: entries.sorted { $0.id < $1.id }, empties: empties.sorted(), failures: failures.sorted(),
-            activeDebugGates: activeDebugGates())
+            entries: entries.sorted { $0.id < $1.id }, empties: empties.sorted(), failures: failures,
+            activeDebugGates: activeDebugGates(), failureReasons: failureReasons,
+            excludedProjects: discovery.excludedProjects, scriptsEnabled: scriptsEnabled)
         do {
             try manifest.encoded().write(to: dst.appendingPathComponent("manifest.json"))
         } catch {
@@ -406,36 +492,34 @@ public enum SnapshotPipeline {
         let det = entries.count - nonDet.count
         let dt = Date().timeIntervalSince(start)
         print("""
-        [snap capture] \(lbl)  (git \(sha))
-          scenes=\(folders.count)  captured=\(entries.count)  empty=\(empties.count)  failed=\(failures.count)
+        [snap capture] \(lbl)  (git \(sha))  SceneScript=\(scriptsEnabled ? "on" : "off")
+          scenes=\(folders.count)  captured=\(entries.count)  empty=\(empties.count)  failed=\(failures.count)  excluded=\(discovery.excludedProjects.count)
           determinism: 결정 \(det) / 비결정 \(nonDet.count)\(nonDet.isEmpty ? "" : "  " + nonDet.prefix(12).joined(separator: ","))
           셀프체크 성립: \(selfChecked)/\(entries.count) (2차 캡처가 픽셀을 낸 씬)
           empties(범위 밖 비디오-백드 추정 포함): \(empties.prefix(20).joined(separator: ","))\(empties.count > 20 ? " …+\(empties.count - 20)" : "")
           elapsed=\(String(format: "%.1f", dt))s  →  \(dst.path)
         """)
-        if !failures.isEmpty { fputs("[snap] ⚠️ \(failures.count) 씬 마운트 실패: \(failures.joined(separator: ","))\n", stderr) }
+        if !failures.isEmpty { fputs("[snap] ⚠️ \(failures.count) 씬 캡처 실패: \(failures.joined(separator: ","))\n", stderr) }
+        if requireComplete && !empties.isEmpty {
+            fputs("[snap] --require-complete: no canonical frame for \(empties.joined(separator: ", "))\n", stderr)
+            return 2
+        }
 
         // **H13(2026-09-01) 셀프체크 모집단 하한.**
-        // 종전엔 helper 프로세스가 못 뜨거나(위 catch) 곧바로 죽으면 `selfCheckDir` 에 PNG 가
-        // 하나도 없고, 그러면 아래 else 분기가 **기준선 전건**을 deterministic=false /
-        // selfMaxDiff=-1 로 내려놓은 뒤 그대로 exit 0 이었다. 그 매니페스트가 설치되면
-        // `--compare` 는 전건을 lax 로 판정한다(`Snapshot.swift` 의 goldenVerdict:
-        // strict mean 1.5 / frac 0.004 → lax 14.0 / 0.20). 즉 경고 한 줄만 stderr 로 흐르고
-        // 게이트가 통째로 관대해진 채 초록이 나온다 — 이 저장소가 반복해 물린 "모집단 0에서
-        // 나오는 초록" 그 자체다.
+        // helper가 만든 프레임이 없으면 selfMaxDiff=-1로 저장한다. 비교는 이 항목에
+        // 엄격 임계를 쓰지만 기준선의 결정성을 확인하지 못한 사실은 여전히 남는다.
         //
         // 90% 인 이유는 `SnapshotCompare.runCompare` 의 compared 하한과 같다 — 판정 임계가
         // 아니라 **하네스 온전성** 기준이라 느슨해도 잡으려는 것(전건/대량 소실)을 놓치지 않는다.
         // 정수 산술로 쓴다(비율을 Double 로 냈다가 되돌리면
         // `scripts/spec/check_int_narrowing.py` 가 막는 부류가 된다).
-        let minSelfCheckedPercent = 90
+        let minSelfCheckedPercent = requireComplete ? 100 : 90
         if !entries.isEmpty, selfChecked * 100 < entries.count * minSelfCheckedPercent {
             let pct = selfChecked * 100 / entries.count
             fputs("[snap] ❌ 셀프체크가 \(selfChecked)/\(entries.count) (\(pct)%) 씬에서만 성립 — "
                   + "하한 \(minSelfCheckedPercent)% 미만. 별도 프로세스 셀프체크 helper 가 못 떴거나 "
-                  + "중간에 죽었다(WAPLE_SNAPSHOT_HELPER 확인). 이 매니페스트는 결정성 분류가 "
-                  + "없는 것과 같고, 설치되면 `--compare` 가 전건을 lax 임계로 판정한다 — "
-                  + "기준선으로 쓰지 마라.\n", stderr)
+                  + "중간에 죽었다(WAPLE_SNAPSHOT_HELPER 확인). 결정성 검증 범위가 부족해 "
+                  + "기준선으로 사용할 수 없습니다.\n", stderr)
             return 2
         }
         guard !entries.isEmpty || !failures.isEmpty else {
@@ -451,9 +535,18 @@ public enum SnapshotPipeline {
     // 아래 본문 주석의 근거로 `captureFrame` 쪽 인스턴스 대입으로 옮겼다.
 
     static func pinRenderSettings(root: String) -> () -> Void {
-        let oldFit = SceneRenderSettings.fitMode
+        // Assigning the resolved value back to the caller would persist automatic choices
+        // as explicit preferences. Keep all writes in a short-lived CLI suite instead.
+        let originalRender = SceneRenderSettings.defaults
+        let originalAssets = BaseAssetsSettings.defaults
+        let rootURL = URL(fileURLWithPath: NSString(string: root).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        let assets = DeepScan.assetsDirectory(for: rootURL)
+        let suite = "waple.capture.\(UUID().uuidString)"
+        let pinned = UserDefaults(suiteName: suite)!
+        SceneRenderSettings.defaults = pinned
+        BaseAssetsSettings.defaults = pinned
         SceneRenderSettings.fitMode = fitMode
-        let oldBase = BaseAssetsSettings.baseAssetsDirectory
+        BaseAssetsSettings.baseAssetsDirectory = assets
         let oldEpoch = TextScriptEngine.captureDateEpochMillis
         TextScriptEngine.captureDateEpochMillis = captureEpochMillis
         let oldRandomSeed = TextScriptEngine.captureRandomSeed
@@ -477,13 +570,13 @@ public enum SnapshotPipeline {
         // `r.capturePointerUV` 를 대입해야 한다.** 이 함수는 더 이상 그것을 대신해 주지 않는다 —
         // 여기가 거는 것은 fitMode·base-assets·captureEpoch·randomSeed 넷뿐이다.
         // 현재 도달점은 셋: `captureFrame`(아래) · `ProfilePipeline.runProfile` · `AppDelegate.captureSceneStill`.
-        let assetsPath = ProcessInfo.processInfo.environment["WAPLE_BASE_ASSETS"] ?? (root + "/assets")
-        if FileManager.default.fileExists(atPath: assetsPath + "/shaders/common.h") {
-            BaseAssetsSettings.baseAssetsDirectory = URL(fileURLWithPath: assetsPath, isDirectory: true)
+        return {
+            SceneRenderSettings.defaults = originalRender
+            BaseAssetsSettings.defaults = originalAssets
+            pinned.removePersistentDomain(forName: suite)
+            TextScriptEngine.captureDateEpochMillis = oldEpoch
+            TextScriptEngine.captureRandomSeed = oldRandomSeed
         }
-        return { SceneRenderSettings.fitMode = oldFit; BaseAssetsSettings.baseAssetsDirectory = oldBase
-                 TextScriptEngine.captureDateEpochMillis = oldEpoch
-                 TextScriptEngine.captureRandomSeed = oldRandomSeed }
     }
 
     /// F145: 렌더 출력을 변형하는 WAPLE_* 디버그 게이트(mount/encode 시 ProcessInfo 에서 라이브로 읽힘 —

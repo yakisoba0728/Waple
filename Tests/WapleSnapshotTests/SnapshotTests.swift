@@ -213,4 +213,30 @@ final class SnapshotTests: XCTestCase {
     func testParseCaptureTimesAllInvalidUsesFallback() {
         XCTAssertEqual(parseCaptureTimes("abc,def", fallback: [6.0]), [6.0])
     }
+
+    func testCaptureTimesExcludeExcessiveFiniteReplayBeforeRendering() {
+        XCTAssertEqual(parseCaptureTimes("600,600.01,1048576,1e30,6", fallback: [2]), [600, 6])
+        XCTAssertEqual(parseCaptureTimes("1e30", fallback: [6]), [6])
+    }
+
+    func testCapturePlanBoundsTheWholeSequenceIncludingRepeatedFrames() {
+        let times = (0..<64).map(String.init).joined(separator: ",")
+        let full = SnapshotCapturePlan(times, fallback: [6])
+        XCTAssertFalse(full.exceedsBudget)
+        XCTAssertEqual(full.times, (0..<64).map(Float.init))
+        let excess = SnapshotCapturePlan(times + ",1", fallback: [6])
+        XCTAssertTrue(excess.exceedsBudget)
+        XCTAssertEqual(excess.times, full.times)
+        XCTAssertTrue(SnapshotCapturePlan("6,1e100", fallback: [6]).exceedsBudget)
+        XCTAssertTrue(SnapshotCapturePlan(nil, fallback: [601]).times.isEmpty)
+    }
+
+    func testCapturePlanFlagsOutOfRangeNumbersEvenAmongValidTimes() {
+        for token in ["-1", "inf", "-inf", "NaN", "600.01", "1e30"] {
+            let plan = SnapshotCapturePlan("0,\(token),6", fallback: [2])
+            XCTAssertTrue(plan.exceedsBudget, token)
+            XCTAssertEqual(plan.times, [0, 6])
+        }
+        XCTAssertFalse(SnapshotCapturePlan("0,600", fallback: [2]).exceedsBudget)
+    }
 }

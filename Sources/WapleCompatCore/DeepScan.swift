@@ -22,6 +22,34 @@ private final class SemaphoreResultBox<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
 }
 
+enum DeepIssue: String {
+    case invalidProject = "invalid-project"
+    case unsupportedType = "unsupported-type"
+    case sceneAssets = "scene-assets"
+    case requiredAssetMissing = "required-asset-missing"
+    case shaderMissing = "shader-missing"
+    case shaderTranslation = "shader-translation"
+    case shaderCompile = "shader-compile"
+    case effectOutput = "effect-output"
+    case effectBinding = "effect-binding"
+    case metalUnavailable = "metal-unavailable"
+    case audioMissing = "audio-missing"
+    case audioOpen = "audio-open"
+    case oggDecode = "ogg-decode"
+    case oggBudget = "ogg-budget"
+    case videoProbe = "video-probe"
+    case videoEmpty = "video-empty"
+    case ffmpegUnavailable = "ffmpeg-unavailable"
+    case webmFallback = "webm-fallback"
+    case webEntry = "web-entry"
+    case presetDependency = "preset-dependency"
+    case imageDecode = "image-decode"
+
+    var unverified: Bool {
+        self == .metalUnavailable || self == .oggBudget || self == .webmFallback
+    }
+}
+
 /// `@unchecked Sendable` 근거: **모든 가변 필드는 `sync {}`(NSLock) 안에서만 만진다.**
 /// 이 집계기는 `DispatchQueue.concurrentPerform` 워커 수십 개가 동시에 두드리는 유일한 공유
 /// 상태이고, 그래서 애초에 락을 들고 태어났다(`sync` 가 그 락이다). 락 밖에서 필드를 읽는 곳은
@@ -32,6 +60,19 @@ final class DeepAgg: @unchecked Sendable {
     func sync<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
     // project-level
+    let ffmpegAvailable: Bool
+    let oggBudget: TimeInterval
+    init(ffmpegAvailable: Bool = FFmpegConverter.isAvailable, oggBudget: TimeInterval = DeepScan.oggDecodeTimeBudget) {
+        self.ffmpegAvailable = ffmpegAvailable
+        self.oggBudget = oggBudget
+    }
+
+    // Folder names identify local copies even when two projects share a workshop ID.
+    private(set) var strictIssues: [String: Set<DeepIssue>] = [:]
+    func record(_ issue: DeepIssue, for folder: String) {
+        sync { _ = strictIssues[folder, default: []].insert(issue) }
+    }
+
     var projTypeTotal: [String: Int] = [:]
     var projTypeSupported: [String: Int] = [:]
     var projectJSONTotal = 0, projectJSONOK = 0
@@ -56,7 +97,7 @@ final class DeepAgg: @unchecked Sendable {
     var effectInstances = 0, effectHandPort = 0, effectShaderMissing = 0
     var translateAttempt = 0, translateOK = 0
     var translateFailSamples: [String] = []
-    var mslJobs: [String: String] = [:]                    // unique MSL -> representative provenance
+    var mslJobs: [String: [String: String]] = [:]          // unique MSL -> folder -> sample pass
     // filled after compile pass:
     var compileAttempt = 0, compileOK = 0
     var compileFailClusters: [String: [String]] = [:]      // first error token -> sample provenances
@@ -87,6 +128,7 @@ final class DeepAgg: @unchecked Sendable {
 
     // audio / sounds
     var soundRefs = 0, soundPresent = 0
+    var nativeSoundAttempt = 0, nativeSoundOK = 0
     var soundByExt: [String: Int] = [:]
     // ogg(Vorbis) 순수 Swift 디코드 전수 검증(참조 파일별): 에러 0 / 헤더 정합 / 비무음 / NaN 없음.
     var oggRefs = 0, oggDecodeOK = 0, oggDecodeFail = 0, oggSilent = 0, oggNaN = 0
@@ -114,6 +156,11 @@ final class DeepAgg: @unchecked Sendable {
 struct PkgAssets {
     let package: ScenePackage
     let assetsDir: URL?
+    var fallbackAssetsDir: URL?
+
+    static func project(_ package: ScenePackage, assetsDir: URL?) -> Self {
+        PkgAssets(package: package, assetsDir: assetsDir, fallbackAssetsDir: BaseAssetsSettings.bundledAssetsDirectory)
+    }
 
     func pkgData(_ name: String) -> Data? {
         if let d = package.data(for: name) { return d }
@@ -123,7 +170,12 @@ struct PkgAssets {
 
     // Case-insensitive component walk under assetsDir, identical to the renderer's baseAssetURL.
     func baseAssetURL(_ name: String) -> URL? {
-        guard let root = assetsDir, let path = WallpaperPathSecurity.normalizedRelativePath(name) else { return nil }
+        guard let path = WallpaperPathSecurity.normalizedRelativePath(name) else { return nil }
+        if let root = assetsDir, let file = baseAssetURL(path, in: root) { return file }
+        return fallbackAssetsDir.flatMap { baseAssetURL(path, in: $0) }
+    }
+
+    private func baseAssetURL(_ path: String, in root: URL) -> URL? {
         if let exact = WallpaperPathSecurity.containedFileURL(path, root: root),
            FileManager.default.fileExists(atPath: exact.path) { return exact }
         let rootURL = root.standardizedFileURL
@@ -189,14 +241,8 @@ struct PkgAssets {
 
 // MARK: - Deep scanner
 
-/// 병렬 스캔 워커에 넘기는 **읽기 전용** 입력 묶음.
-///
-/// `@unchecked Sendable` 근거: 세 필드 모두 스캔이 시작되기 전에 확정되고 그 뒤로는 아무도
-/// 변형하지 않는다(워커는 읽기만 한다). `WallpaperType` 은 연관값 없는 enum 이고 `URL` 은 이미
-/// Sendable 이지만, WapleCore 의 public 타입이라 자동 `Sendable` 추론을 받지 못해 컴파일러가
-/// 그 사실을 볼 수 없다 — `@preconcurrency import WapleCore` 로 모듈 전체를 덮는 대신 실제로
-/// 큐를 넘는 이 값들만 국소적으로 표시한다(WapleCore 가 나중에 Sendable 을 선언해도 무해).
-private struct DeepScanInputs: @unchecked Sendable {
+/// Worker inputs are immutable for the duration of a scan.
+private struct DeepScanInputs: Sendable {
     let folders: [URL]
     let knownTypes: [String: WallpaperType]
     let assetsDir: URL?
@@ -221,22 +267,28 @@ public enum DeepScan {
     /// WAPLE_DEEP_OGG_BUDGET 환경변수로 오버라이드 가능(예산 경로 검증 등 디버그 게이트).
     static let oggDecodeTimeBudget: TimeInterval = {
         if let s = ProcessInfo.processInfo.environment["WAPLE_DEEP_OGG_BUDGET"],
-           let v = Double(s), v >= 0 { return v }
+           let v = Double(s), v.isFinite, v >= 0 { return v }
         return 120
     }()
 
-    /// - Returns: (마크다운 리포트, 프로젝트-레벨 미지원 건수 — F151 `--deep --strict` 게이트용. "미지원" 은
-    ///   DeepReport 의 프로젝트-레벨 표(ALL 행)와 동일 기준: 핵심 에셋 파싱 실패, 위 리포트 각주 참고,
-    ///   프로젝트 발견 여부 — false 면 루트/--only 오지정으로 스캔이 무의미, 호출측은 비정상 종료할 것.)
-    public static func run(rootPath: String, only: String?) -> (report: String, unsupported: Int, projectsFound: Bool) {
+    /// The default count retains the core-asset contract. Strict additionally requires that
+    /// the selected shader, audio and video checks passed for each individual project.
+    public static func run(rootPath: String, only: String?, strict: Bool = false)
+        -> (report: String, unsupported: Int, projectsFound: Bool) {
+        run(rootPath: rootPath, only: only, strict: strict, ffmpegAvailable: FFmpegConverter.isAvailable,
+            device: MTLCreateSystemDefaultDevice())
+    }
+
+    static func run(rootPath: String, only: String?, strict: Bool, ffmpegAvailable: Bool,
+                    device: MTLDevice?, oggBudget: TimeInterval = oggDecodeTimeBudget)
+        -> (report: String, unsupported: Int, projectsFound: Bool) {
         let root = URL(fileURLWithPath: NSString(string: rootPath).expandingTildeInPath, isDirectory: true).standardizedFileURL
-        let assetsDir = firstExisting([root.appendingPathComponent("assets"),
-                                       root.deletingLastPathComponent().appendingPathComponent("assets")])
+        let assetsDir = assetsDirectory(for: root)
         let container = projectContainer(root)
         var folders = projectFolders(container)
         // F137: id 멤버십뿐 아니라 각 프로젝트의 실제 type 도 미리 색인 — preset 의존 검증이 "존재하는가"
-        // 뿐 아니라 "마운트 가능한 타입인가"(scene/video/web)까지 확인하게 한다(런타임 PresetResolver/
-        // RendererFactory 는 application/unknown/preset 의존을 지원 안 함).
+        // 뿐 아니라 "마운트 가능한 타입인가"(scene/video/web/image)까지 확인하게 한다(런타임 PresetResolver/
+        // RendererFactory는 application, 미지원 타입, 중첩 preset을 거부).
         //
         // **[3차 웨이브 AB] 색인 키가 폴더명 하나뿐이라 F411 과 같은 거짓 미해소를 냈다.**
         // 런타임 `PresetResolver` 와 형제 스캐너(`WallpaperCompatibilityAnalyzer.knownProjectIDs`)는
@@ -263,7 +315,7 @@ public enum DeepScan {
             return ("", 0, false)
         }
 
-        let agg = DeepAgg()
+        let agg = DeepAgg(ffmpegAvailable: ffmpegAvailable, oggBudget: oggBudget)
         let started = Date()
 
         // 병렬 워커에 넘기는 읽기 전용 입력을 상자 하나로 묶는다. `folders`/`knownTypes` 는 위에서
@@ -278,21 +330,23 @@ public enum DeepScan {
         }
 
         // stock assets/*.tex (WE official texture library)
-        if let assetsDir {
-            scanAssetTextures(assetsDir, agg: agg)
+        // The stock inventory covers the local corpus only. An external lookup pack may
+        // contain thousands of unrelated textures, even for a single-project invocation.
+        if let stock = corpusAssetsDirectory(for: root) {
+            scanAssetTextures(stock, agg: agg)
         }
 
         let translateElapsed = Date().timeIntervalSince(started)
 
         // Deferred Metal compile pass (deduped by MSL).
-        compileShaders(agg: agg)
+        compileShaders(agg: agg, device: device)
 
         let elapsed = Date().timeIntervalSince(started)
         let report = Report.render(agg: agg, root: root, assetsDir: assetsDir,
                                    projectCount: folders.count, translateElapsed: translateElapsed, elapsed: elapsed)
         let totalAll = agg.projTypeTotal.values.reduce(0, +)
         let supAll = agg.projTypeSupported.values.reduce(0, +)
-        return (report, totalAll - supAll, true)
+        return (report, strict ? agg.strictIssues.count : totalAll - supAll, true)
     }
 
     // MARK: project dispatch
@@ -300,6 +354,7 @@ public enum DeepScan {
     static func scanProject(_ folder: URL, assetsDir: URL?, knownTypes: [String: WallpaperType], agg: DeepAgg) {
         guard let raw = try? ProjectJSONParser.readObject(in: folder) else {
             agg.sync { agg.projectJSONTotal += 1; agg.projTypeTotal["invalid", default: 0] += 1 }
+            agg.record(.invalidProject, for: folder.lastPathComponent)
             return
         }
         // **[3차 웨이브 AB]** `raw` 는 이미 이 폴더의 project.json 을 파싱한 결과다 — 다시 직렬화해
@@ -311,15 +366,20 @@ public enum DeepScan {
 
         scanProperties(raw: raw, agg: agg)
 
-        var supported = false
+        let supported: Bool
+        let failure: DeepIssue
         switch project.type {
         case .scene:
+            failure = .sceneAssets
             supported = scanScene(folder, project: project, assetsDir: assetsDir, agg: agg)
         case .video:
+            failure = .videoProbe
             supported = scanVideo(folder, project: project, agg: agg)
         case .web:
+            failure = .webEntry
             supported = scanWeb(folder, project: project, agg: agg)
         case .preset:
+            failure = .presetDependency
             // F137: 의존 대상이 코퍼스에 존재할 뿐 아니라 실제로 마운트 가능한 타입(scene/video/web)일 때만
             // "resolved" — application/unknown/또다른 preset 은 존재해도 런타임에서 "지원하지 않는 타입"으로
             // 실패한다(AppLogic.PresetResolver target.type != .preset 요구 + RendererFactory default:nil).
@@ -327,17 +387,22 @@ public enum DeepScan {
             if let dep = project.dependency, let depType = knownTypes[dep] {
                 switch depType {
                 case .scene, .video, .web: ok = true
-                default: ok = false
+                default: ok = depType.isImage
                 }
             } else {
                 ok = false
             }
             agg.sync { agg.presetTotal += 1; if ok { agg.presetResolved += 1 } }
             supported = ok
+        case .unknown where project.type.isImage:
+            failure = .imageDecode
+            supported = (try? StillImageRenderer.decode(project: project)) != nil
         case .application, .unknown:
+            failure = .unsupportedType
             supported = false
         }
         if supported { agg.sync { agg.projTypeSupported[type, default: 0] += 1 } }
+        else { agg.record(failure, for: folder.lastPathComponent) }
     }
 
     static func scanProperties(raw: [String: Any], agg: DeepAgg) {
@@ -401,7 +466,7 @@ public enum DeepScan {
             guard let folderPackage = ScenePackage.fromDirectory(folder) else { return false }
             package = folderPackage
         }
-        let res = PkgAssets(package: package, assetsDir: assetsDir)
+        let res = PkgAssets.project(package, assetsDir: assetsDir)
 
         // 1) scene parse (real code path, with base-assets resolution)
         // **[3차 웨이브 AB]** 씬 문서 이름은 `project.json` 의 `file` 이 정한다 — 렌더러가 넘기는
@@ -413,6 +478,9 @@ public enum DeepScan {
         do {
             doc = try SceneDocument.parse(package: package,
                                           assets: { res.baseAssetURL($0).flatMap { try? Data(contentsOf: $0) } },
+                                          onMissingRequiredAsset: {
+                                              agg.record(.requiredAssetMissing, for: folder.lastPathComponent)
+                                          },
                                           sceneFileName: project.fileName)
         } catch { return false }
         agg.sync {
@@ -436,7 +504,7 @@ public enum DeepScan {
         }
 
         // 3) shaders (effect translate path)
-        scanEffects(doc: doc, res: res, projectID: project.id, agg: agg)
+        scanEffects(doc: doc, res: res, projectID: folder.lastPathComponent, agg: agg)
 
         // 4) models: every .mdl entry
         var modelsAllOK = true
@@ -455,9 +523,9 @@ public enum DeepScan {
         }
 
         // 6) scene sounds present + format
-        scanSceneSounds(doc: doc, package: package, agg: agg)
+        scanSceneSounds(doc: doc, package: package, projectID: folder.lastPathComponent, agg: agg)
 
-        // scene "supported" (strict): parse ok + all attempted core assets decode/parse.
+        // Core asset counts are kept independently of the subsequent strict compilation pass.
         let ok = texAllOK && modelsAllOK && particlesAllOK
         if ok { agg.sync { agg.sceneSupported += 1 } }
         return ok
@@ -552,24 +620,18 @@ public enum DeepScan {
         for o in doc.objects3D { effects.append(contentsOf: o.effects) }
         for eff in effects {
             agg.sync { agg.effectInstances += 1 }
-            // **[정정 2026-09-01] 스톡 7종을 번역 시도 없이 건너뛰고 있었다 — 렌더러와 순서가 반대다.**
-            // 종전: `if handPortNames.contains(eff.name) { effectHandPort += 1; continue }`.
-            // 그런데 렌더러(`SceneRendererResources` 의 이펙트 빌드 체인)는 **translated 우선**이다 —
-            // `buildTranslatedEffect` 를 먼저 시도하고, 실패했을 때만 `buildHandPortEffect` 로
-            // 폴백한다(그 자리 주석: "pkg 동봉 GLSL 은 실제 WE 셰이더라 손-포팅 근사보다 항상
-            // 정확"). 출생 커밋 시점에도 이미 그 순서였다. 그래서 스캐너는 **렌더러가 실제로
-            // 컴파일하는 셰이더를 쳐다보지도 않은 채** 그 7종을 "hand-port 로 해결" 로 집계했고,
-            // 이 MARK 절의 선언("mirrors buildTranslatedEffect enumeration")과도 어긋났다.
-            //
-            // 이제 스톡 이펙트도 같은 번역 스캔을 통과시키고, **번역이 하나도 안 서는 경우에만**
-            // hand-port 로 센다 — 그래야 `DeepReport` 의 "resolved via hand-port stock effect" 가
-            // 실제 렌더러 결과와 같은 뜻이 된다.
-            // (스캐너는 MSL 컴파일까지는 못 한다. `GLSLTranslator.translate` 성공을 근사로 쓰는
-            //  것은 비-스톡 이펙트에서 종전부터 쓰던 것과 같은 기준이다.)
+            guard eff.initialVisible else { continue }
+            // Shipped shaders take precedence over the seven built-ins. Only a missing
+            // source with an existing stock implementation has a known fallback. A supplied
+            // shader which fails translation or compilation still fails the strict probe.
             let handPortAvailable = handPortNames.contains(eff.name)
-            var anyTranslated = false
+            var needsHandPort = false
             let manifest = loadManifest(eff, res: res)
             let effectRoot = PkgAssets.effectLocalRoot(eff)
+            let activeFBOs = Set(manifest.fbos.filter {
+                EffectManifest.evaluate($0.conditions, combos: eff.instanceCombos)
+            }.map(\.name))
+            var writesOutput = false
             // **G-B2-06 정정(2026-08-20).** 종전 주석은 "씬 패스 배열은 셰이더 패스만 담는다" 였고
             // 그에 맞춰 셰이더 패스만 세는 커서를 뒀다. 원본 파서를 뜯어 보니 반대다 — 씬 오버라이드는
             // 매니페스트 `passes[]` 의 **원본 배열 인덱스**로 정렬되고 명령 패스도 슬롯을 하나 쓴다
@@ -577,13 +639,24 @@ public enum DeepScan {
             // 렌더러는 `SceneRenderer.sceneOverride(forRawPassIndex:in:)` 로 고쳤다. 스캐너가 안 따라오면
             // **렌더러가 실제로 컴파일하는 것과 다른 셰이더를 검사하는 오라클**이 된다.
             for (i, mp) in manifest.passes.enumerated() {
-                if mp.command == "copy" || mp.command == "swap" { continue }   // shader-less command pass
-                let meta = resolveShaderMeta(mp, eff: eff, res: res, root: effectRoot)
+                guard EffectManifest.evaluate(mp.conditions, combos: eff.instanceCombos),
+                      mp.command != "swap" else { continue }
+                // Unknown targets fall back to effect output in SceneRendererResources.
+                if mp.target.map(activeFBOs.contains) != true { writesOutput = true }
+                if mp.command == "copy" { continue }
+                if mp.binds.contains(where: {
+                    EffectManifest.evaluate($0.conditions, combos: eff.instanceCombos) && !(0..<128).contains($0.index)
+                }) {
+                    agg.record(.effectBinding, for: projectID)
+                }
+                let meta = resolveShaderMeta(mp, eff: eff, manifest: manifest, res: res, root: effectRoot)
                 guard let vData = res.scopedData("shaders/\(meta.base).vert", root: effectRoot),
                       let fData = res.scopedData("shaders/\(meta.base).frag", root: effectRoot),
                       let vert = String(data: vData, encoding: .utf8),
                       let frag = String(data: fData, encoding: .utf8) else {
                     agg.sync { agg.effectShaderMissing += 1 }
+                    if handPortAvailable { needsHandPort = true }
+                    else { agg.record(.shaderMissing, for: projectID) }
                     continue
                 }
                 let scenePass = i < eff.passList.count ? eff.passList[i] : SceneEffectPass()
@@ -592,19 +665,17 @@ public enum DeepScan {
                 agg.sync { agg.translateAttempt += 1 }
                 if let t = GLSLTranslator.translate(vertex: vert, fragment: frag, combos: combos,
                                                     include: { res.scopedInclude($0, root: effectRoot) }) {
-                    anyTranslated = true
                     agg.sync {
                         agg.translateOK += 1
-                        if agg.mslJobs[t.msl] == nil { agg.mslJobs[t.msl] = provenance }
+                        agg.mslJobs[t.msl, default: [:]][projectID] = provenance
                     }
                 } else {
+                    agg.record(.shaderTranslation, for: projectID)
                     agg.sync { if agg.translateFailSamples.count < 40 { agg.translateFailSamples.append(provenance) } }
                 }
             }
-            // 렌더러의 폴백 순서 그대로 — translated 가 하나도 안 서야 hand-port 로 간다.
-            if handPortAvailable && !anyTranslated {
-                agg.sync { agg.effectHandPort += 1 }
-            }
+            if !writesOutput { agg.record(.effectOutput, for: projectID) }
+            if needsHandPort { agg.sync { agg.effectHandPort += 1 } }
         }
     }
 
@@ -614,7 +685,7 @@ public enum DeepScan {
         return EffectManifest(passes: [.init(material: nil, shader: nil, target: nil, binds: [])], fbos: [])
     }
 
-    static func resolveShaderMeta(_ mp: EffectManifest.Pass, eff: SceneEffect, res: PkgAssets,
+    static func resolveShaderMeta(_ mp: EffectManifest.Pass, eff: SceneEffect, manifest: EffectManifest, res: PkgAssets,
                                   root: String? = nil)
         -> (base: String, matCombos: [String: Int], matTextures: [String?]) {
         var shaderName = mp.shader
@@ -630,12 +701,16 @@ public enum DeepScan {
             }
             if let texs = mp0["textures"] as? [Any] { matTextures = texs.map { $0 as? String } }
         }
+        if shaderName == nil, let key = manifest.replacementKey, key != eff.name,
+           res.scopedData("shaders/effects/\(key).frag", root: root) != nil {
+            shaderName = "effects/\(key)"
+        }
         return (shaderName ?? "effects/\(eff.name)", matCombos, matTextures)
     }
 
     static func resolveCombos(frag: String, scenePass: SceneEffectPass, matCombos: [String: Int], matTextures: [String?]) -> [String: Int] {
-        var combos = matCombos
-        for (k, v) in scenePass.combos { combos[k] = v }
+        var combos = GLSLTranslator.uppercasedComboKeys(matCombos)
+        for (k, v) in GLSLTranslator.uppercasedComboKeys(scenePass.combos) { combos[k] = v }
         for (slot, comboName) in GLSLTranslator.samplerCombos(frag) where combos[comboName] == nil {
             let sceneBound = slot < scenePass.textureNames.count && scenePass.textureNames[slot] != nil
             let matBound = slot < matTextures.count && matTextures[slot] != nil
@@ -646,27 +721,33 @@ public enum DeepScan {
 
     // MARK: deferred Metal compile
 
-    static func compileShaders(agg: DeepAgg) {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            // F140: 조용한 스킵 대신 명시 표식 — DeepReport 가 "n/a" 대신 이유를 밝힌다.
+    static func compileShaders(agg: DeepAgg, device: MTLDevice?) {
+        let jobs = Array(agg.mslJobs)
+        guard let device else {
             agg.sync { agg.metalDeviceUnavailable = true }
+            for (_, owners) in jobs {
+                for folder in owners.keys { agg.record(.metalUnavailable, for: folder) }
+            }
             return
         }
-        let jobs = Array(agg.mslJobs)   // [(msl, provenance)]
         DispatchQueue.concurrentPerform(iterations: jobs.count) { i in
             autoreleasepool {
-                let (msl, prov) = jobs[i]
+                let (msl, owners) = jobs[i]
+                let errorToken: String
                 agg.sync { agg.compileAttempt += 1 }
                 do {
                     let lib = try device.makeLibrary(source: msl, options: nil)
-                    let ok = lib.makeFunction(name: "ev_main") != nil && lib.makeFunction(name: "ef_main") != nil
-                    agg.sync {
-                        if ok { agg.compileOK += 1 }
-                        else { agg.addSample(&agg.compileFailClusters, "missing-entrypoint", prov) }
+                    if lib.makeFunction(name: "ev_main") != nil && lib.makeFunction(name: "ef_main") != nil {
+                        agg.sync { agg.compileOK += 1 }
+                        return
                     }
+                    errorToken = "missing-entrypoint"
                 } catch {
-                    let token = firstErrorToken("\(error)")
-                    agg.sync { agg.addSample(&agg.compileFailClusters, token, prov) }
+                    errorToken = firstErrorToken("\(error)")
+                }
+                for (folder, provenance) in owners {
+                    agg.record(.shaderCompile, for: folder)
+                    agg.sync { agg.addSample(&agg.compileFailClusters, errorToken, provenance) }
                 }
             }
         }
@@ -745,7 +826,7 @@ public enum DeepScan {
 
     // MARK: sounds
 
-    static func scanSceneSounds(doc: SceneDocument, package: ScenePackage, agg: DeepAgg) {
+    static func scanSceneSounds(doc: SceneDocument, package: ScenePackage, projectID: String, agg: DeepAgg) {
         for sound in doc.sounds {
             for path in sound.sounds {
                 let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
@@ -755,20 +836,31 @@ public enum DeepScan {
                     agg.soundRefs += 1; if present { agg.soundPresent += 1 }
                     if !ext.isEmpty { agg.soundByExt[ext, default: 0] += 1 }
                 }
-                // ogg(Vorbis) 전수 디코드 검증 — 순수 Swift 디코더로 실제 PCM 화까지 확인.
-                if ext == "ogg", let data {
-                    verifyOgg(data, path: path, agg: agg)
+                guard let data else {
+                    agg.record(.audioMissing, for: projectID)
+                    continue
+                }
+                if ext == "ogg" {
+                    if let issue = verifyOgg(data, path: path, agg: agg) {
+                        agg.record(issue, for: projectID)
+                    }
+                } else {
+                    // Match the player's native open path without starting audio or requiring output hardware.
+                    let duration = (try? AVAudioPlayer(data: data).duration) ?? 0
+                    let valid = duration.isFinite && duration > 0
+                    agg.sync { agg.nativeSoundAttempt += 1; if valid { agg.nativeSoundOK += 1 } }
+                    if !valid { agg.record(.audioOpen, for: projectID) }
                 }
             }
         }
     }
 
     /// ogg 1개를 실제 디코드해 정합성 집계: 에러 0 / 채널·레이트 기록 / RMS 비무음 / NaN·Inf 없음.
-    static func verifyOgg(_ data: Data, path: String, agg: DeepAgg) {
+    static func verifyOgg(_ data: Data, path: String, agg: DeepAgg) -> DeepIssue? {
         // F681: 누적 디코드 시간이 예산을 넘으면 이 파일은 디코드하지 않는다(스캔 시간 상한 — 실패 아님).
-        if agg.sync({ agg.oggDecodeSeconds >= oggDecodeTimeBudget }) {
+        if agg.sync({ agg.oggDecodeSeconds >= agg.oggBudget }) {
             agg.sync { agg.oggRefs += 1; agg.oggSkippedBudget += 1 }
-            return
+            return .oggBudget
         }
         let started = CFAbsoluteTimeGetCurrent()
         defer {
@@ -777,19 +869,21 @@ public enum DeepScan {
         }
         guard let audio = try? OggVorbisDecoder.decode(data), audio.frameCount > 0 else {
             agg.sync { agg.oggRefs += 1; agg.oggDecodeFail += 1; agg.addSample2(&agg.oggFailSamples, "decode:\(path)") }
-            return
+            return .oggDecode
         }
         var sumSq = 0.0
         var bad = false
         for s in audio.samples { if s.isNaN || s.isInfinite { bad = true; break }; sumSq += Double(s) * Double(s) }
         let rms = bad ? 0 : (audio.samples.isEmpty ? 0 : (sumSq / Double(audio.samples.count)).squareRoot())
         agg.sync {
-            agg.oggRefs += 1; agg.oggDecodeOK += 1
+            agg.oggRefs += 1
+            if bad { agg.oggDecodeFail += 1 } else { agg.oggDecodeOK += 1 }
             agg.oggChannels[audio.channels, default: 0] += 1
             agg.oggRates[audio.sampleRate, default: 0] += 1
             if bad { agg.oggNaN += 1; agg.addSample2(&agg.oggFailSamples, "NaN:\(path)") }
             else if rms < 1e-6 { agg.oggSilent += 1; agg.addSample2(&agg.oggFailSamples, "silent:\(path)") }
         }
+        return bad ? .oggDecode : nil
     }
 
     // MARK: video
@@ -858,6 +952,13 @@ public enum DeepScan {
             return isPlayable
         } else if VideoRenderer.unsupportedExtensions.contains(ext) {
             agg.sync { agg.videoTotal += 1; agg.videoConvertible += 1 }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size == 0 {
+                agg.record(.videoEmpty, for: folder.lastPathComponent)
+            } else if !agg.ffmpegAvailable {
+                // RendererFactory can still try WebM via WebKit. No browser runs in a deep scan.
+                agg.record(ext == "webm" ? .webmFallback : .ffmpegUnavailable, for: folder.lastPathComponent)
+            }
             return true   // supported-in-principle via FFmpegConverter (availability reported separately)
         } else {
             agg.sync { agg.videoTotal += 1; agg.videoUnknownContainer += 1; agg.addSample2(&agg.videoFailSamples, "\(project.id)/\(file)") }
@@ -950,9 +1051,30 @@ public enum DeepScan {
         return AssetJSON.dictionary(d)
     }
 
-    static func firstExisting(_ urls: [URL]) -> URL? {
-        for u in urls where FileManager.default.fileExists(atPath: u.path) { return u }
-        return nil
+    static func firstExisting(_ urls: [URL], directoriesOnly: Bool = false) -> URL? {
+        urls.first { url in
+            var isDirectory = ObjCBool(false)
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+                && (!directoriesOnly || isDirectory.boolValue)
+        }
+    }
+
+    private static func corpusAssetsDirectory(for root: URL) -> URL? {
+        let parent = root.deletingLastPathComponent()
+        var candidates = [root, parent].map { $0.appendingPathComponent("assets", isDirectory: true) }
+        if parent.lastPathComponent == "backgrounds" {
+            candidates.append(parent.deletingLastPathComponent().appendingPathComponent("assets", isDirectory: true))
+        }
+        return firstExisting(candidates, directoriesOnly: true)
+    }
+
+    /// Deep scans, metadata probes and offscreen mounts use this pack before the bundled fallback.
+    static func assetsDirectory(for root: URL) -> URL? {
+        if let explicit = ProcessInfo.processInfo.environment["WAPLE_BASE_ASSETS"], !explicit.isEmpty {
+            let path = URL(fileURLWithPath: NSString(string: explicit).expandingTildeInPath, isDirectory: true)
+            if let pack = firstExisting([path], directoriesOnly: true) { return pack }
+        }
+        return corpusAssetsDirectory(for: root) ?? BaseAssetsSettings.baseAssetsDirectory
     }
 }
 

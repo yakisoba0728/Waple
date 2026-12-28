@@ -42,8 +42,14 @@ public enum ProfilePipeline {
     /// `project.json` 의 `file` 이 단독 결정자이고 `.pkg` 는 그 파일이 디스크에 없을 때의 폴백이다.
     static func mountPackage(_ folder: URL, project suppliedProject: WallpaperProject? = nil) -> ScenePackage? {
         let project = suppliedProject ?? (try? ProjectJSONParser.parse(folderURL: folder))
+        // Metadata-less legacy packages can still be inspected. Never discard broken metadata
+        // to mount a stale scene which the app cannot select.
+        if project == nil {
+            guard !FileManager.default.fileExists(atPath: folder.appendingPathComponent("project.json").path),
+                  ScenePackage.legacyPackageURL(in: folder) != nil else { return nil }
+        }
         switch ScenePackage.resolveMountSource(folderURL: folder,
-                                               fileName: project?.fileName ?? "scene.pkg",
+                                               fileName: project?.fileName,
                                                hasDependency: project?.dependency != nil) {
         case .package(let pkgURL):
             guard let d = try? ScenePackage.readData(at: pkgURL, in: folder, mapped: true) else { return nil }
@@ -84,8 +90,6 @@ public enum ProfilePipeline {
     }
 
     public static func runInventory(root: String, outCSV: URL) -> Int32 {
-        let restore = SnapshotPipeline.pinRenderSettings(root: root)
-        defer { restore() }
         // F520: 루트 오지정으로 씬 0개면 빈 CSV 를 쓰고 exit 0 → CI 오인 방지(capture/compare 와 동일 가드).
         let folders = SnapshotPipeline.sceneFolders(root: root)
         guard !folders.isEmpty else {
@@ -93,10 +97,9 @@ public enum ProfilePipeline {
         }
         // F680: 공유 에셋 리졸버 — assets: nil 이면 models/util/*.json 등 pkg 외 참조를 쓰는 레이어가
         // 파스 단계에서 드롭되어 layers/effects 카운트가 실제보다 적게 찍혔다(3706286085: 실물 36오브젝트인데
-        // layers=0 실측). DeepScan 과 동일 해석(root/assets → 형제 assets 순으로 첫 존재).
+        // layers=0 실측). DeepScan과 같은 탐색 순서로 번들 에셋까지 확인한다.
         let rootURL = URL(fileURLWithPath: NSString(string: root).expandingTildeInPath, isDirectory: true).standardizedFileURL
-        let assetsDir = DeepScan.firstExisting([rootURL.appendingPathComponent("assets"),
-                                                rootURL.deletingLastPathComponent().appendingPathComponent("assets")])
+        let assetsDir = DeepScan.assetsDirectory(for: rootURL)
         var rows: [InventoryRow] = []
         var dropped: [String] = []
         for folder in folders {
@@ -106,7 +109,7 @@ public enum ProfilePipeline {
                 guard let pkg = mountPackage(folder, project: project) else {
                     dropped.append("\(id): 마운트 실패"); return
                 }
-                let res = PkgAssets(package: pkg, assetsDir: assetsDir)
+                let res = PkgAssets.project(pkg, assetsDir: assetsDir)
                 guard let doc = try? SceneDocument.parse(
                     package: pkg,
                     assets: { res.baseAssetURL($0).flatMap { try? Data(contentsOf: $0) } },
@@ -139,15 +142,17 @@ public enum ProfilePipeline {
     /// initialVisible/visible 이 true→false 로 새로 마킹된 레이어/텍스트/파티클 수를 센다(드롭이 아니라
     /// 마킹이라 두 파스의 배열 길이/순서가 항상 같음 — index 로 zip 비교). CSV 는 영향 있는 씬만 기록.
     public static func runVisBlast(root: String, outCSV: URL) -> Int32 {
-        let restore = SnapshotPipeline.pinRenderSettings(root: root)
-        defer { restore() }
         let folders = SnapshotPipeline.sceneFolders(root: root)
         guard !folders.isEmpty else {
             fputs("[profile] ⚠️ 씬 0개 — root 지정 확인: \(root)\n", stderr); return 2
         }
         let rootURL = URL(fileURLWithPath: NSString(string: root).expandingTildeInPath, isDirectory: true).standardizedFileURL
-        let assetsDir = DeepScan.firstExisting([rootURL.appendingPathComponent("assets"),
-                                                rootURL.deletingLastPathComponent().appendingPathComponent("assets")])
+        let assetsDir = DeepScan.assetsDirectory(for: rootURL)
+        let previousVisibility = ProcessInfo.processInfo.environment["WAPLE_VIS_INHERIT"]
+        defer {
+            if let previousVisibility { setenv("WAPLE_VIS_INHERIT", previousVisibility, 1) }
+            else { unsetenv("WAPLE_VIS_INHERIT") }
+        }
         var rows: [VisBlastRow] = []
         var dropped: [String] = []
         var scanned = 0
@@ -158,7 +163,7 @@ public enum ProfilePipeline {
                 guard let pkg = mountPackage(folder, project: project) else {
                     dropped.append("\(id): 마운트 실패"); return
                 }
-                let res = PkgAssets(package: pkg, assetsDir: assetsDir)
+                let res = PkgAssets.project(pkg, assetsDir: assetsDir)
                 let assetsFn: (String) -> Data? = { res.baseAssetURL($0).flatMap { try? Data(contentsOf: $0) } }
                 setenv("WAPLE_VIS_INHERIT", "0", 1)
                 guard let off = try? SceneDocument.parse(package: pkg, assets: assetsFn,
@@ -170,11 +175,11 @@ public enum ProfilePipeline {
                                                       sceneFileName: project?.fileName) else {
                     dropped.append("\(id): 씬 파스 실패(on)"); return
                 }
-                scanned += 1
                 guard off.layers.count == on.layers.count, off.texts.count == on.texts.count,
                       off.particles.count == on.particles.count else {
-                    fputs("[vis-blast] ⚠️ \(id): 두 파스 배열 길이 불일치(비결정 스킵)\n", stderr); return
+                    dropped.append("\(id): 두 파스 배열 길이 불일치(비결정 스킵)"); return
                 }
+                scanned += 1
                 // 종전 지표는 initialVisible 플립만 셌다 — 그건 **스크립트 없는** 자식만 잡는다.
                 // 자기 visible 스크립트를 가진 자식은 initialVisible 이 시드일 뿐이라 마킹 대상이 아니고
                 // hiddenByAncestor(런타임 하드 게이트)로 간다. 두 축을 다 세지 않으면 새 반경이 0 으로 보인다.
@@ -221,6 +226,7 @@ public enum ProfilePipeline {
     struct FormatAgg: Codable { var count = 0; var outBytes = 0; var inBytes = 0; var ms = 0.0 }
     struct ProfileResult: Codable {
         let id: String
+        let scriptsEnabled: Bool
         let layers: Int, effects: Int, particles: Int
         let is3D: Bool, hdr: Bool, bloom: Bool
         let totalMountColdMs: Double
@@ -251,7 +257,7 @@ public enum ProfilePipeline {
     enum CaptureError: Error { case invalidDimensions, missingFrame }
 
     static func measureCapture(width: Int, height: Int, capture: () -> [URL]) throws -> Double {
-        guard width > 0, height > 0, width <= Int.max / height / 4 else {
+        guard SnapshotPipeline.validFrameSize(width: width, height: height) else {
             throw CaptureError.invalidDimensions
         }
         let start = CFAbsoluteTimeGetCurrent()
@@ -268,8 +274,10 @@ public enum ProfilePipeline {
         return elapsed
     }
 
-    public static func runProfile(root: String, outDir: URL, only: String, remount: Bool, frameW: Int, frameH: Int) -> Int32 {
-        guard frameW > 0, frameH > 0, frameW <= Int.max / frameH / 4 else {
+    public static func runProfile(root: String, outDir: URL, only: String, remount: Bool,
+                                  frameW: Int, frameH: Int, scriptsEnabled: Bool = false) -> Int32 {
+        guard SnapshotPipeline.validFrameSize(width: frameW, height: frameH),
+              SnapshotPipeline.validFrameSize(width: SnapshotPipeline.thumbW, height: SnapshotPipeline.thumbH) else {
             fputs("[profile] invalid frame dimensions: \(frameW)x\(frameH)\n", stderr); return 2
         }
         let fm = FileManager.default
@@ -311,9 +319,8 @@ public enum ProfilePipeline {
         // F680: 메타 파스도 inventory 와 같은 공유 에셋 리졸버를 쓴다 — 없으면 models/util/*.json 참조
         // 레이어가 드롭되어 JSON 의 layers/effects 카운트가 실제보다 적게 나온다(동일 결함 클래스).
         let rootURL = URL(fileURLWithPath: NSString(string: root).expandingTildeInPath, isDirectory: true).standardizedFileURL
-        let assetsDir = DeepScan.firstExisting([rootURL.appendingPathComponent("assets"),
-                                                rootURL.deletingLastPathComponent().appendingPathComponent("assets")])
-        let mres = PkgAssets(package: mpkg, assetsDir: assetsDir)
+        let assetsDir = DeepScan.assetsDirectory(for: rootURL)
+        let mres = PkgAssets.project(mpkg, assetsDir: assetsDir)
         guard let mdoc = try? SceneDocument.parse(
             package: mpkg,
             assets: { mres.baseAssetURL($0).flatMap { try? Data(contentsOf: $0) } },
@@ -324,12 +331,9 @@ public enum ProfilePipeline {
         let is3D = mdoc.camera3D != nil && !mdoc.objects3D.isEmpty
         let effects = mdoc.layers.reduce(0) { $0 + $1.effects.count }
 
-        // 메인 액터 전용 API. 이 CLI 는 파이프라인을 main.swift 최상위(메인 스레드)에서 동기로만
-        // 돌린다(이 파일에 디스패치 없음) — SnapshotPipeline.captureFrame 과 같은 근거.
-        let container = MainActor.assumeIsolated {
-            NSView(frame: NSRect(x: 0, y: 0, width: SnapshotPipeline.thumbW, height: SnapshotPipeline.thumbH))
-        }
+        let drawableSize = CGSize(width: SnapshotPipeline.thumbW, height: SnapshotPipeline.thumbH)
         let r = SceneRenderer()
+        r.allowsSceneScripts = scriptsEnabled
         defer { r.teardown(); WapleProfiler.enabled = false }
         // [2026-08-26] 포인터 핀은 이제 **인스턴스 소유**다. 종전에는 프로세스 전역
         // `SceneRenderer.capturePointerUV` 였고, 위 `pinRenderSettings`(:244)가 그것을 걸어 주었기
@@ -344,7 +348,7 @@ public enum ProfilePipeline {
         let footBefore = physFootprint()
         WapleProfiler.reset(); WapleProfiler.enabled = true
         let m0 = CFAbsoluteTimeGetCurrent()
-        do { try r.mount(in: container, project: project) }
+        do { try r.mountOffscreen(project: project, drawableSize: drawableSize) }
         catch { WapleProfiler.enabled = false; fputs("[profile] mount FAILED \(only): \(error)\n", stderr); return 1 }
         let coldMountMs = (CFAbsoluteTimeGetCurrent() - m0) * 1000
         let footAfter = physFootprint()
@@ -381,7 +385,7 @@ public enum ProfilePipeline {
         if remount {
             WapleProfiler.reset()   // enabled 유지
             let w0 = CFAbsoluteTimeGetCurrent()
-            if (try? r.mount(in: container, project: project)) != nil {
+            if (try? r.mountOffscreen(project: project, drawableSize: drawableSize)) != nil {
                 warmMountMs = (CFAbsoluteTimeGetCurrent() - w0) * 1000
                 phasesWarm = WapleProfiler.phases
             }
@@ -412,7 +416,7 @@ public enum ProfilePipeline {
         let sumPhases = phasesColdMs.values.reduce(0, +)
 
         let result = ProfileResult(
-            id: only, layers: mdoc.layers.count, effects: effects, particles: mdoc.particles.count,
+            id: only, scriptsEnabled: scriptsEnabled, layers: mdoc.layers.count, effects: effects, particles: mdoc.particles.count,
             is3D: is3D, hdr: mdoc.hdr, bloom: mdoc.bloom,
             totalMountColdMs: coldMountMs, totalMountWarmMs: warmMountMs,
             phasesColdMs: phasesColdMs, phasesWarmMs: phasesWarm?.mapValues { $0 * 1000 },
