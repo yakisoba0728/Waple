@@ -209,13 +209,13 @@ jobs:
           OUT="$(mktemp -d)/WapleSaver"
           xcrun clang -fobjc-arc -bundle -mmacosx-version-min=13.0 \
             -framework AppKit -framework AVFoundation -framework CoreMedia \
-            -framework QuartzCore -framework ScreenSaver \
+            -framework QuartzCore -framework ScreenSaver -framework ImageIO \
             Sources/WapleSaver/WapleSaverView.m \
             -o "$OUT"
 
       - name: Screensaver lifecycle regressions
         if: matrix.configuration == 'debug'
-        run: python3 -m unittest scripts.dev.tests.test_waple_saver_native
+        run: python3 -m unittest scripts.dev.tests.test_waple_saver_native scripts.dev.tests.test_package_smoke
 
       # Debug and release must both pass, including optimization-dependent regressions.
       - name: Test
@@ -806,6 +806,16 @@ jobs:
       # [2026-11-20 — 4288 → 4334] 전체 감사 수정분 881d6316의 Apple Silicon
       # Xcode 27.2 debug 실측: executed=4334, skipped=58, failures=0.
       # 정본 정적 개수도 4334이며 실행 대상 7개 전부 성공했다.
+      # [2026-12-28 — 4334 → 4514] 09575cc4 기반 통합 감사 후속 작업.
+      # Apple Silicon Swift 6.4.4 debug·release 각각, 기본 프로젝트 19개, Workshop 원본 없음.
+      # 7개 번들 executed=4514, skipped=63, failures=0. 정적 선언 수와 일치.
+      # App +92, Render +50, CompatCore +23, Core +7, Library +5, Snapshot +3.
+      # [2026-12-28 — 4514 → 4528] 입자 사전 시뮬레이션·분포·크기·재질 회귀 Core +9, Render +5.
+      # Apple Silicon Swift 6.4.4 release, WE_ROOT와 기본 프로젝트 지정, Workshop 없음.
+      # 7개 번들 executed=4528, skipped=46, failures=0. 정적 선언 수와 일치.
+      # [2026-12-28 — 4528 → 4534] 효과 정점 투영과 역행렬 회귀 Render +6.
+      # Apple Silicon Swift 6.4.4 release, WE_ROOT와 기본 프로젝트 지정, Workshop 없음.
+      # 7개 번들 executed=4534, skipped=46, failures=0. 정적 선언 수와 일치.
       - name: Skip / execution census
         if: always()
         run: |
@@ -831,10 +841,10 @@ jobs:
             echo "::error::스킵 ${SKIPPED}건 — 상한 100 초과. GPU/코퍼스 없이 대량 스킵되고 있을 가능성이 크다."
             exit 1
           fi
-          # (하한 4334 — 실행 수 래칫과 그 이력) — 근거는 이 스텝 위 YAML 주석에 있다.
+          # (하한 4534 — 실행 수 래칫과 그 이력) — 근거는 이 스텝 위 YAML 주석에 있다.
           # run 블록 밖으로 옮긴 이유도 거기 적었다(21,000바이트 한도).
-          if [ "${EXECUTED:-0}" -lt 4334 ]; then
-            echo "::error::실행 ${EXECUTED}건 — 하한 4334 미만. 테스트가 사라졌거나 스위트가 중간에 죽었다."
+          if [ "${EXECUTED:-0}" -lt 4534 ]; then
+            echo "::error::실행 ${EXECUTED}건 — 하한 4534 미만. 테스트가 사라졌거나 스위트가 중간에 죽었다."
             exit 1
           fi
 

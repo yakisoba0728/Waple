@@ -7,10 +7,29 @@ import sys
 import tempfile
 import unittest
 
+from scripts.dev.package_smoke import check_saver
+
 ROOT = Path(__file__).resolve().parents[3]
 
 @unittest.skipUnless(sys.platform == "darwin", "requires native macOS ScreenSaver/AppKit")
 class WapleSaverNativeTests(unittest.TestCase):
+    def test_loadable_saver_bundle_with_a_private_host(self):
+        with tempfile.TemporaryDirectory(prefix="waple-saver-bundle-") as temporary:
+            saver = Path(temporary) / "Waple.saver"
+            binary = saver / "Contents/MacOS/WapleSaver"
+            binary.parent.mkdir(parents=True)
+            shutil.copytree(ROOT / "Sources/WapleSaver/Resources", saver / "Contents/Resources")
+            (saver / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleExecutable": "WapleSaver", "CFBundleIdentifier": "kr.yaki.waple.saver.test",
+                "CFBundlePackageType": "BNDL", "CFBundleDevelopmentRegion": "ko",
+                "NSPrincipalClass": "WapleSaverView",
+            }))
+            subprocess.run(["xcrun", "clang", "-fobjc-arc", "-bundle", "-mmacosx-version-min=13.0",
+                            "-framework", "AppKit", "-framework", "AVFoundation", "-framework", "CoreMedia",
+                            "-framework", "QuartzCore", "-framework", "ScreenSaver", "-framework", "ImageIO",
+                            str(ROOT / "Sources/WapleSaver/WapleSaverView.m"), "-o", str(binary)], check=True)
+            check_saver(saver)
+
     def test_public_callbacks_and_bundle_localization(self):
         with tempfile.TemporaryDirectory(prefix="waple-saver-native-") as temporary:
             app = Path(temporary) / "SaverTest.app"
@@ -27,7 +46,7 @@ class WapleSaverNativeTests(unittest.TestCase):
             binary = macos / "SaverTest"
             subprocess.run(["xcrun", "clang", "-fobjc-arc", "-mmacosx-version-min=13.0",
                             "-framework", "AppKit", "-framework", "AVFoundation", "-framework", "CoreMedia",
-                            "-framework", "QuartzCore", "-framework", "ScreenSaver",
+                            "-framework", "QuartzCore", "-framework", "ScreenSaver", "-framework", "ImageIO",
                             str(ROOT / "scripts/dev/tests/WapleSaverLifecycleDriver.m"), "-o", str(binary)],
                            check=True, capture_output=True, text=True)
             video = Path(temporary) / "fixture.mp4"

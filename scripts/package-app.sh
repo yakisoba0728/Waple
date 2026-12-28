@@ -14,7 +14,12 @@ WAPLE_SIGN_IDENTITY="${WAPLE_SIGN_IDENTITY:--}"
 CONFIG=release
 swift build -c "$CONFIG"
 
-APP="$PWD/Waple.app"
+# Local validation can keep both products away from an existing app or disk image.
+OUTPUT_DIR="${WAPLE_PACKAGE_OUTPUT_DIR:-$PWD}"
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
+[ "$OUTPUT_DIR" != / ] || { echo "Refusing to package at filesystem root" >&2; exit 1; }
+APP="$OUTPUT_DIR/Waple.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp ".build/$CONFIG/Waple" "$APP/Contents/MacOS/Waple"
@@ -22,6 +27,10 @@ cp ".build/$CONFIG/Waple" "$APP/Contents/MacOS/Waple"
 # 앱 아이콘 — scripts/make-icon.sh 로 생성해 커밋한 .icns 를 번들에 동봉(CFBundleIconFile 로 참조).
 mkdir -p "$APP/Contents/Resources"
 cp "scripts/Waple.icns" "$APP/Contents/Resources/Waple.icns"
+cp LICENSE NOTICE "$APP/Contents/Resources/"
+# Preserve both relative links in NOTICE inside the installed app.
+mkdir -p "$APP/Contents/Resources/spec/assets"
+cp spec/assets/manifest.json spec/assets/inventory.json "$APP/Contents/Resources/spec/assets/"
 
 # 현지화 카탈로그 — 키가 곧 한국어 원문이라 ko.lproj 는 비어 있고, en.lproj 만 실제 번역을 담는다.
 # **앱 번들의 Contents/Resources** 에 놓는 것이 핵심이다: SwiftUI 의 Text("한국어") 리터럴은
@@ -80,7 +89,7 @@ for language in ko en; do
 done
 xcrun clang -fobjc-arc -bundle -mmacosx-version-min=13.0 \
   -framework AppKit -framework AVFoundation -framework CoreMedia \
-  -framework QuartzCore -framework ScreenSaver \
+  -framework QuartzCore -framework ScreenSaver -framework ImageIO \
   Sources/WapleSaver/WapleSaverView.m \
   -o "$SAVER/Contents/MacOS/WapleSaver"
 
@@ -97,6 +106,7 @@ cat > "$SAVER/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>${WAPLE_VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSPrincipalClass</key><string>WapleSaverView</string>
+  <key>CFBundleDevelopmentRegion</key><string>ko</string>
 </dict>
 </plist>
 PLIST
@@ -154,25 +164,12 @@ SAVER_ID=$(codesign -dvv "$SAVER" 2>&1 | sed -n 's/^Identifier=//p')
 [ -f "$APP/Contents/Resources/WEAssets/shaders/common.h" ] \
   || { echo "!! 앱에 WEAssets/shaders/common.h 가 없다 — 씬이 흰 화면으로 나간다" >&2; exit 1; }
 
-# ② 실행: 앱을 실제로 띄워 **죽지 않는지** 본다. 마운트·plist·서명 검증만으로는
-#    v0.1.0-beta.3 의 즉사(Bundle.module fatalError)를 못 잡았다.
-#    WAPLE_SKIP_SMOKE=1 로 끌 수 있다(GUI 세션이 없는 환경 대비).
-if [ "${WAPLE_SKIP_SMOKE:-0}" != "1" ]; then
-  SMOKE_LOG="$(mktemp)"
-  "$APP/Contents/MacOS/Waple" > "$SMOKE_LOG" 2>&1 &
-  SMOKE_PID=$!
-  sleep 6
-  if kill -0 "$SMOKE_PID" 2>/dev/null; then
-    kill "$SMOKE_PID" 2>/dev/null || true
-    wait "$SMOKE_PID" 2>/dev/null || true
-    echo "  실행 스모크 통과(6초 생존)"
-  else
-    echo "!! 앱이 6초 안에 죽었다 — 배포 불가. 로그:" >&2
-    head -20 "$SMOKE_LOG" >&2
-    rm -f "$SMOKE_LOG"
-    exit 1
-  fi
-  rm -f "$SMOKE_LOG"
+# ② Never launch an ordinary user session. A run must process an AppKit event, verify the
+# packaged resources/localizations and emit a normal termination marker before the deadline.
+if [ "${WAPLE_SKIP_SMOKE:-0}" = "1" ]; then
+  python3 scripts/dev/package_smoke.py "$APP" --resources-only
+else
+  python3 scripts/dev/package_smoke.py "$APP"
 fi
 
 echo "Built $APP"
@@ -180,7 +177,7 @@ echo "Built $APP"
 # ── 배포용 DMG ──────────────────────────────────────────────────────────
 # 외부 의존성 없이(zero-dep) hdiutil 로 압축 DMG(UDZO) 생성. 스테이징 폴더에
 # 앱 + /Applications 심볼릭 링크를 넣어 드래그 설치 UX 를 준다.
-DMG="$PWD/Waple.dmg"
+DMG="$OUTPUT_DIR/Waple.dmg"
 rm -f "$DMG"
 STAGING="$(mktemp -d)"
 # hdiutil 실패 등 set -e 중간 종료 시에도 스테이징이 /tmp 에 남지 않도록 EXIT trap(make-icon.sh:9 와 동일 패턴).

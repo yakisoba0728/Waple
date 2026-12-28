@@ -30,9 +30,12 @@ static id makePlayer(id receiver, SEL selector, AVPlayerItem *item) {
 }
 @interface ProbeSaver : WapleSaverView
 @property(nonatomic, copy) NSDictionary *configuration;
+@property(nonatomic) CFTimeInterval now;
+@property(nonatomic) NSUInteger reads;
 @end
 @implementation ProbeSaver
-- (id)configuredValueForKey:(NSString *)key { return self.configuration[key]; }
+- (NSDictionary *)readConfiguration { self.reads += 1; return self.configuration ?: @{}; }
+- (CFTimeInterval)configurationTime { return self.now; }
 @end
 
 static void check(BOOL condition, NSString *message) {
@@ -68,6 +71,9 @@ static void checkFailedDecode(NSString *path, BOOL english) {
     NSString *message = view.messageLayer.string;
     check([message containsString:english ? @"Unable to play the video" : @"동영상을 재생할 수 없습니다"],
           @"decode failure displays localized guidance");
+    view.now += 2.0;
+    [view animateOneFrame];
+    check(!view.player, @"polling does not keep retrying the same corrupt file");
     [view stopAnimation];
     [view startAnimation];
     check(view.player && view.player != first, @"restart attempts a fresh decode");
@@ -115,10 +121,58 @@ int main(int argc, const char *argv[]) {
         finish(item, NO);
         check(player.plays == plays, @"failed seek must not resume");
         view.configuration = @{@"videoPath": @(argv[1]), @"videoFitMode": @"stretch", @"videoPlaybackRate": @9};
-        [view startAnimation];
+        NSUInteger reads = view.reads;
+        for (int frame = 0; frame < 30; frame++) { [view animateOneFrame]; }
+        check(reads == view.reads && player.defaultRate == 1.5, @"animation frames do not poll preferences continuously");
+        view.now += 2.0;
+        [view animateOneFrame];
         check(view.player == player, @"settings change reuses the decoder");
         check([view.playerLayer.videoGravity isEqual:AVLayerVideoGravityResize], @"stretch pass-through");
         check(player.defaultRate == 2, @"untrusted rate is bounded");
+        NSString *other = [@(argv[1]) stringByAppendingString:@".mov"];
+        check([@"video" writeToFile:other atomically:YES encoding:NSUTF8StringEncoding error:nil], @"write second fixture");
+        end(item);
+        plays = player.plays;
+        view.configuration = @{@"videoPath": other, @"videoPlaybackRate": @0.75};
+        view.now += 2.0;
+        [view animateOneFrame];
+        ProbePlayer *replacement = (ProbePlayer *)view.player;
+        check(replacement && replacement != player && replacement.plays == 1 && replacement.muted,
+              @"path change replaces the player and starts playback while active");
+        finish(item, YES);
+        check(player.plays == plays, @"seek completion must not revive a replaced player");
+        check([@"new video" writeToFile:other atomically:YES encoding:NSUTF8StringEncoding error:nil], @"replace fixture");
+        view.now += 2.0;
+        [view animateOneFrame];
+        check(view.player && view.player != replacement && view.player.defaultRate == 0.75, @"reload same-path replacement");
+        NSString *still = [other stringByAppendingString:@".png"];
+        NSBitmapImageRep *pixels = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nil pixelsWide:2 pixelsHigh:2
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bytesPerRow:0 bitsPerPixel:0];
+        memset(pixels.bitmapData, 255, pixels.bytesPerRow * 2);
+        NSData *png = [pixels representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        check([png writeToFile:still atomically:YES], @"write still fixture");
+        view.configuration = @{@"videoPath": other, @"snapshotPath": still};
+        view.now += 2.0;
+        [view animateOneFrame];
+        CALayer *picture = view.layer.sublayers.lastObject;
+        check(!view.player && !view.messageLayer && picture.contents, @"explicit still replaces the previous video");
+        [view setFrameSize:NSMakeSize(240, 120)];
+        check(CGRectEqualToRect(picture.frame, view.bounds), @"snapshot resizes with the host");
+        view.now += 2.0;
+        [view animateOneFrame];
+        check(picture == view.layer.sublayers.lastObject, @"unchanged image reuses the layer");
+        check([png writeToFile:still atomically:YES], @"replace PNG in place");
+        view.now += 2.0;
+        [view animateOneFrame];
+        check(picture != view.layer.sublayers.lastObject, @"same-path PNG replacement reloads");
+        [view stopAnimation];
+        view.configuration = @{@"videoPath": other};
+        view.now += 2.0;
+        [view animateOneFrame];
+        check(!view.player, @"stopped instances never reactivate on a late timer");
+        [view startAnimation];
+        check(view.player && view.player.muted, @"disabling snapshots restores muted video");
         [view stopAnimation];
         NSLog(@"SAVER_LIFECYCLE_OK %@", english ? @"en" : @"ko");
     }
