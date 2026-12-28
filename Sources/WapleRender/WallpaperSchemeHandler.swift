@@ -173,7 +173,10 @@ public final class WallpaperSchemeHandler: NSObject, @MainActor WKURLSchemeHandl
         let patches = compatPatches
         let patchedFiles = compatFiles
         let deliver: @MainActor @Sendable (ResponseEvent) -> Bool = { [weak self] event in
-            self?.deliver(event, id: id) ?? false
+            // A cancelled job may already be queued on MainActor when WebKit
+            // reuses the old task's address for the next media range request.
+            guard !Task.isCancelled else { return false }
+            return self?.deliver(event, id: id) ?? false
         }
         let job = Task.detached(priority: .userInitiated) {
             await WallpaperSchemeHandler.streamFile(

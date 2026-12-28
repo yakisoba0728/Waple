@@ -122,13 +122,20 @@ final class WallpaperSchemeHandlerTests: XCTestCase {
 
         let handler = WallpaperSchemeHandler(rootURL: root)
         let task = ThreadRecordingSchemeTask(url: URL(string: "waple-asset://wallpaper/pv.webm")!)
-        handler.webView(WKWebView(), start: task)
+        let webView = WKWebView()
+        // Keep MainActor occupied while the first response queues. Reusing the mock
+        // models WebKit allocating the next range task at the cancelled task's address.
+        handler.webView(webView, start: task)
+        Thread.sleep(forTimeInterval: 0.05)
+        handler.webView(webView, stop: task)
+        handler.webView(webView, start: task)
         let deadline = Date(timeIntervalSinceNow: 3)
         while !task.finished, Date() < deadline {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
         }
 
         XCTAssertTrue(task.finished)
+        XCTAssertEqual(task.responseCount, 1)
         XCTAssertEqual((task.response as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertEqual(task.receivedData, payload)
         XCTAssertGreaterThan(task.dataEvents, 1)  // 청크 스트리밍 경로를 실제로 탔는지
@@ -142,6 +149,8 @@ private final class ThreadRecordingSchemeTask: NSObject, WKURLSchemeTask {
     let request: URLRequest
     // 테스트가 콜백과 완료 여부를 다른 룰룹에서 관찰하므로 상태 접근을 동기화한다.
     private let lock = NSLock()
+    private var _responseCount = 0
+    var responseCount: Int { lock.withLock { _responseCount } }
     private var _response: URLResponse?
     private var _receivedData = Data()
     private var _dataEvents = 0
@@ -164,6 +173,7 @@ private final class ThreadRecordingSchemeTask: NSObject, WKURLSchemeTask {
     func didReceive(_ response: URLResponse) {
         lock.withLock {
             _responseOnMainThread = Thread.isMainThread
+            _responseCount += 1
             _response = response
         }
     }
