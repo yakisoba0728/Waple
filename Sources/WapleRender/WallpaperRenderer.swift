@@ -59,3 +59,9 @@ public enum RendererError: Error, Equatable {
     case unsupportedCodec
     case assetMissing
 }
+
+/// Call after applying playback policy to active renderers of the same cloned wallpaper.
+/// Only presentation clocks are aligned. Each screen keeps its own volume, policy and scripts.
+public protocol ClonePlaybackSynchronizing: AnyObject {
+    @MainActor func synchronizePlayback(with leader: WallpaperRenderer)
+}

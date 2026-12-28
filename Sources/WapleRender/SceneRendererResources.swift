@@ -62,6 +62,7 @@ extension SceneRenderer {
         var engineParams: [ShaderEngineParam] = []
         var materialParams: [MaterialParam] = []
         var compositeSlots: [(slot: Int, layerID: Int)] = []
+        var usesVertexProjection = false
     }
     /// X-①: 이름 있는 FBO 1개의 할당 스펙 — 세 갈래다.
     ///   ① `fit`(실물 cursorripple `fit:512`, fluidsimulation `fit:256`) — **정사각이 아니다**.
@@ -358,12 +359,12 @@ extension SceneRenderer {
 
     /// 레이어를 후→전 순서(JSON 순서)로 GPU 리소스화. 디코드 실패 레이어는 스킵.
     func buildLayers(doc: SceneDocument, package: ScenePackage, device: MTLDevice, sceneID: String,
-                     project: WallpaperProject? = nil) -> [GPULayer] {
+                     project: WallpaperProject? = nil, runtimeSlot: Int? = nil) -> [GPULayer] {
         // W-7: 정사영 씬의 실효 FOV는 general.perspectiveoverridefov다
         // (`wallpaper64.exe` 0x140189278–0x1401892c4). 인스턴스에 보존해 정적 버퍼와
         // encodeLayer의 애니/스크립트 재빌드가 같은 값을 소비한다. 클램프는 정점 소비부에서
         // 매번 적용(W-8, 0x140189b1a–0x140189b4c)하므로 파서의 저작 원문은 훼손하지 않는다.
-        layerPerspectiveFov = doc.perspectiveOverrideFov
+        if runtimeSlot == nil { layerPerspectiveFov = doc.perspectiveOverrideFov }
         // E1(⑥): `SceneRenderer` 의 `projW`/`projH` 인스턴스 프로퍼티와 **동일한 클램프**를 쓴다
         // (`Float(max(1, doc.projectionWidth))`). 종전엔 이 쿼드 정점 계산만 무클램프
         // `doc.projectionWidth/Height` 를 써서 두 경로가 갈릴 수 있었다.
@@ -388,7 +389,8 @@ extension SceneRenderer {
             guard layer.id != 0, !layer.textureEntryName.isEmpty else { return }
             acc[layer.id] = layer.textureEntryName
         }
-        for (uid, layer) in doc.layers.enumerated() {
+        for (offset, layer) in doc.layers.enumerated() {
+            let uid = (runtimeSlot ?? 0) + offset
             // 솔리드 마커(""): 무텍스처 flat 머티리얼 → 흰색 1x1 — 기존 tint 경로(color×brightness, alpha)가 필을 만든다.
             // 컴포지션(_rt_) 레이어: 텍스처는 런타임 스냅샷 — 여기선 placeholder + 효과 dims 를 프로젝션으로 근사
             // (효과 texRes 는 주로 텍셀 오프셋 용도; 화면 크기는 draw 시 결정 — 설계 §3).
@@ -862,7 +864,8 @@ extension SceneRenderer {
                                          texRes: plan.texRes, texWrap: plan.texWrap, texFilter: plan.texFilter,
                                          scripts: passScripts, fullFrameSlots: plan.fullFrameSlots, swapPair: nil,
                                          mediaArtworkSlots: plan.mediaArtworkSlots, animations: passAnimations,
-                                         engineParams: t.engineParams, materialParams: t.materialParams, compositeSlots: plan.compositeSlots))
+                                         engineParams: t.engineParams, materialParams: t.materialParams,
+                                         compositeSlots: plan.compositeSlots, usesVertexProjection: t.usesVertexProjection))
         }
         // 출력(= fbo 타깃 없음 **그리고** swap 아님)이 하나도 없으면 화면에 아무것도 못 쓴다 → 폴백.
         // r4-23: `makeSwapPass` 가 만드는 `command:"swap"` 패스도 `target == nil` 이지만 드로우가
@@ -1475,9 +1478,8 @@ extension SceneRenderer {
     /// F722: 미디어 아트워크 원본 바이트(JPEG/PNG — MediaPoller 공급) → RGBA8 텍스처.
     /// 디코드 실패 시 nil(호출부는 이전 텍스처/placeholder 유지).
     func decodeArtworkTexture(_ data: Data, device: MTLDevice) -> MTLTexture? {
-        guard let image = NSImage(data: data),
-              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              cg.width > 0, cg.height > 0 else { return nil }
+        guard let cg = try? StillImageRenderer.decode(data: data),
+              OffscreenCapture.validSize(width: cg.width, height: cg.height) else { return nil }
         let width = cg.width, height = cg.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         // F840: `&pixels` 를 CGContext(data:) 에 넘기면 inout 로 만든 임시 포인터가 호출 밖으로
@@ -1790,7 +1792,8 @@ extension SceneRenderer {
 
     /// H1: 레이어 커스텀 셰이더 파이프라인. 정점 디스크립터는 translatedPipeline 과 동일(a_Position float3@0,
     /// a_TexCoord float2@12, stride 20, buffer 4). 색상 어태치먼트는 레이어 블렌드 모드에 맞춘다.
-    func translatedLayerPipeline(msl: String, device: MTLDevice, pixelFormat: MTLPixelFormat, additive: Bool) -> MTLRenderPipelineState? {
+    func translatedLayerPipeline(msl: String, device: MTLDevice, pixelFormat: MTLPixelFormat, additive: Bool,
+                                 particleLayout: MTLVertexDescriptor? = nil) -> MTLRenderPipelineState? {
         let lib: MTLLibrary
         do {
             lib = try WapleProfiler.compile(msl) { try device.makeLibrary(source: msl, options: nil) }
@@ -1802,11 +1805,16 @@ extension SceneRenderer {
         let pd = MTLRenderPipelineDescriptor()
         pd.vertexFunction = lib.makeFunction(name: "ev_main")
         pd.fragmentFunction = lib.makeFunction(name: "ef_main")
-        let vd = MTLVertexDescriptor()
-        vd.attributes[0].format = .float3; vd.attributes[0].offset = 0; vd.attributes[0].bufferIndex = 4
-        vd.attributes[1].format = .float2; vd.attributes[1].offset = 12; vd.attributes[1].bufferIndex = 4
-        vd.layouts[4].stride = 20
-        pd.vertexDescriptor = vd
+        if let particleLayout {
+            pd.vertexDescriptor = particleLayout
+            if is3D { pd.depthAttachmentPixelFormat = .depth32Float }
+        } else {
+            let vd = MTLVertexDescriptor()
+            vd.attributes[0].format = .float3; vd.attributes[0].offset = 0; vd.attributes[0].bufferIndex = 4
+            vd.attributes[1].format = .float2; vd.attributes[1].offset = 12; vd.attributes[1].bufferIndex = 4
+            vd.layouts[4].stride = 20
+            pd.vertexDescriptor = vd
+        }
         let att = pd.colorAttachments[0]!
         att.pixelFormat = pixelFormat
         att.isBlendingEnabled = true
@@ -1819,14 +1827,14 @@ extension SceneRenderer {
             att.destinationRGBBlendFactor = .oneMinusSourceAlpha
             att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         }
-        return try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: pd) }
+        return coverage3D.makePipeline(pd, device: device)
     }
 
     /// H1: 레이어 머티리얼 커스텀 셰이더 빌드. 성공 시 CustomLayerShader, 실패 시 nil(→ QuadShaders 폴터).
     /// buildTranslatedEffect 의 5책임 분해를 2D 레이어에 맞춰 단순화한 버전.
-    /// 셰이더 소스(.vert/.frag)는 씬 패키지 안 것만 인정 — 베이스 에셋 팩의 WE 빌트인 셰이더
-    /// (genericimage4 등)까지 이 경로로 빨려 들어오면 검증된 QuadShaders 경로를 불필요하게 우회한다
-    /// (3394601417 주야 토글 회귀 실증). include(common.h 등)만 베이스 팩 폴터 허용.
+    /// Native QuadShaders still handle the genericimage family (3394601417 day/night regression).
+    /// The shipped flag material needs its own animated normal map, cloth and user colors.
+    /// A package override always wins, and its two shader stages must come from the same source.
     func buildCustomLayerShader(_ layer: SceneLayer, texture: MTLTexture, package: ScenePackage, device: MTLDevice,
                                 pixelFormat: MTLPixelFormat) -> CustomLayerShader? {
         guard let shaderName = layer.materialShader else { return nil }
@@ -1836,20 +1844,24 @@ extension SceneRenderer {
             }
             return BuiltinShaderIncludes.lookup(header)
         }
-        guard let vData = packageData("shaders/\(shaderName).vert", package: package),
-              let fData = packageData("shaders/\(shaderName).frag", package: package),
+        let vertex = "shaders/\(shaderName).vert"
+        let fragment = "shaders/\(shaderName).frag"
+        var vertexData = packageData(vertex, package: package)
+        var fragmentData = packageData(fragment, package: package)
+        if shaderName == "flag", vertexData == nil, fragmentData == nil {
+            vertexData = quietAssetData(vertex, package: package)
+            fragmentData = quietAssetData(fragment, package: package)
+        }
+        guard let vData = vertexData, let fData = fragmentData,
               let vert = String(data: vData, encoding: .utf8),
               let frag = String(data: fData, encoding: .utf8) else {
-            NSLog("%@", "[Waple] custom layer shader source missing: \(shaderName)")
+            if vertexData != nil || fragmentData != nil ||
+                !["genericimage", "genericimage2", "genericimage3", "genericimage4", "passthrough"].contains(shaderName) {
+                NSLog("%@", "[Waple] custom layer shader source missing: \(shaderName)")
+            }
             return nil
         }
-        // r4-26: 정확일치 게이트(`combos[comboName] == nil`) 앞에서 키를 접는다 — `resolvePassCombos`
-        // 가 이미 하는 것과 같은 규약이다. 접지 않으면 워크샵이 `"normalmap":1` 로 저작했을 때
-        // 번역기는 접어서(`GLSLTranslator.translate` 진입의 `uppercasedComboKeys`) `NORMALMAP` 으로
-        // 보는데 이 게이트만 못 봐서, 텍스처가 안 물린 슬롯에 1 을 덧씌우거나 그 반대가 된다.
-        // 동봉+설치본은 `[COMBO]` 선언 전건 대문자라 도달 0(비트동일). 형제 자리
-        // `SceneRenderer3D` 의 커스텀 메시 경로도 같은 미접힘이 남아 있으나 그 파일은 이 레인
-        // 소유가 아니다(보고서에 넘김).
+        // Honor an explicit lower-case disable before a bound sampler can enable its combo.
         var combos = GLSLTranslator.uppercasedComboKeys(layer.materialCombos)
         for (slot, comboName) in GLSLTranslator.samplerCombos(frag) where combos[comboName] == nil {
             let bound = slot < layer.materialTextureNames.count && layer.materialTextureNames[slot] != nil
@@ -1876,16 +1888,25 @@ extension SceneRenderer {
                 if engine.hasUpdate { hasAnimations = true }
             }
         }
+        return spriteBindings(translation: t, pipeline: pipe, material: material, scripts: scripts,
+                              texture: texture, textureName: layer.textureEntryName,
+                              names: layer.materialTextureNames, package: package, device: device)
+    }
+
+    func spriteBindings(translation t: TranslatedShader, pipeline pipe: MTLRenderPipelineState,
+                        material: [SIMD4<Float>], scripts: [(slot: Int, engine: TextScriptEngine)] = [],
+                        texture: MTLTexture, textureName: String?, names: [String?],
+                        package: ScenePackage, device: MTLDevice) -> CustomLayerShader {
         let lw = Float(max(1, texture.width)), lh = Float(max(1, texture.height))
         var texRes = [SIMD4<Float>](repeating: SIMD4(lw, lh, lw, lh), count: 10)
         var texWrap = [Float](repeating: 0, count: 10)
         var texFilter = [Float](repeating: 0, count: 10)
         texRes[0] = SIMD4(lw, lh, lw, lh)
-        texWrap[0] = resolveTextureClampUVs(layer.textureEntryName, package: package) ? 1 : 0
-        texFilter[0] = resolveTextureNoInterpolation(layer.textureEntryName, package: package) ? 1 : 0
+        texWrap[0] = resolveTextureClampUVs(textureName, package: package) ? 1 : 0
+        texFilter[0] = resolveTextureNoInterpolation(textureName, package: package) ? 1 : 0
         var aux: [(slot: Int, tex: MTLTexture)] = []
         for slot in t.textureSlots where slot > 0 && slot < 128 {
-            let name = slot < layer.materialTextureNames.count ? layer.materialTextureNames[slot] : nil
+            let name = slot < names.count ? names[slot] : nil
             if let tex = resolveTexture(name, package: package, device: device) {
                 aux.append((slot, tex))
                 if slot < 10 {
@@ -1896,9 +1917,12 @@ extension SceneRenderer {
                 }
             }
         }
+        if t.usesAudio { hasAudio = true }
+        if t.usesTime || t.usesAudio { hasAnimations = true }
         return CustomLayerShader(pipeline: pipe, material: material, aux: aux,
                                  texRes: texRes, texWrap: texWrap, texFilter: texFilter,
-                                 scripts: scripts, engineParams: t.engineParams, materialParams: t.materialParams)
+                                 scripts: scripts, engineParams: t.engineParams,
+                                 materialParams: t.materialParams, usesAudio: t.usesAudio)
     }
 
     /// 효과 보조 텍스처 슬롯 이름 → MTLTexture. 이름 nil/디코드 실패 → 흰색 1x1 폴백
@@ -1967,7 +1991,20 @@ extension SceneRenderer {
                 // 결과가 같고 실질적으로 ①·③ 만 새로 본다 — 그 함수가 지키는 "씬 pkg 가 베이스를
                 // 항상 이긴다" 순서를 재구현 없이 물려받는다.
                 alternate: {
-                    guard root?.isEmpty == false else { return nil }
+                    // Some shipped models (audiophile/grid) include only the source PNG.
+                    // Try package images after every compiled TEX candidate, preserving effect-local order.
+                    if root?.isEmpty != false {
+                        guard !name.hasPrefix("_rt_"), !name.hasSuffix(".tex") else { return nil }
+                        let ext = (name as NSString).pathExtension.lowercased()
+                        let sources = ImageFormats.supportedExtensions.contains(ext)
+                            ? [name, "materials/\(name)"] : ["materials/\(name).png", "materials/\(name).jpg"]
+                        for path in sources {
+                            guard let bytes = packageData(path, package: package),
+                                  let texture = decodeArtworkTexture(bytes, device: device) else { continue }
+                            return (texture, [])
+                        }
+                        return nil
+                    }
                     for c in SceneRenderer.effectLocalTextureCandidates(candidates) {
                         guard let d = effectScopedData(c, root: root, package: package) else { continue }
                         if let v = decodeTexAsset(d, device: device) { return v }
@@ -2180,9 +2217,10 @@ extension SceneRenderer {
 
     /// 파티클 시스템별 텍스처/시뮬/블렌드 준비. 텍스처는 material 의 첫 텍스처(없으면 흰색 폴백).
     /// 자식 링크는 부모 직후에 자체 머티리얼의 GPU 시스템으로 추가(드로우는 부모 sim.childDisplay).
-    func buildParticles(doc: SceneDocument, package: ScenePackage, device: MTLDevice) -> [GPUParticleSystem] {
+    func buildParticles(doc: SceneDocument, package: ScenePackage, device: MTLDevice,
+                        runtimeSlot: Int? = nil) -> [GPUParticleSystem] {
         var out: [GPUParticleSystem] = []
-        func makeSystem(def: ParticleSystemDef, seed: UInt64, sp: SceneParticle,
+        func makeSystem(def: ParticleSystemDef, seed: UInt64, sp: SceneParticle, runtimeSlot: Int? = nil,
                         childOf: (parent: Int, link: Int)? = nil) -> GPUParticleSystem? {
             guard let (tex, frames) = resolveTextureWithFrames(def.material?.textureName,
                                                                package: package, device: device) else { return nil }
@@ -2190,7 +2228,7 @@ extension SceneRenderer {
                 if case .mapSequence(_, true, _) = $0 { return true }; return false
             }
             var g = GPUParticleSystem(
-                sim: ParticleSimulator(def: def, seed: seed), def: def, seed: seed,
+                sim: ParticleSimulator(scene: def, seed: seed), def: def, seed: seed,
                 texture: tex, blendAdditive: def.material?.blend == .additive,
                 origin: SIMD2<Float>(sp.origin.x, sp.origin.y),
                 scale: SIMD2<Float>(sp.scale.x, sp.scale.y),
@@ -2205,7 +2243,7 @@ extension SceneRenderer {
             }
             // F200: 마우스 시차 가중치(레이어 buildLayers 의 GPULayer.parallaxDepth 배선과 동형) — 2D 전용.
             g.parallaxDepth = SIMD2<Float>(sp.parallaxDepth.x, sp.parallaxDepth.y)
-            // 3D 씬 배치(2D 는 위 origin/scale Vec2 만 사용 — 아래 필드 무시).
+            // 3D 씬 배치와 2D 입자 모델의 z·회전 성분.
             g.parent3D = sp.parent
             g.origin3D = SIMD3<Float>(sp.origin3D.x, sp.origin3D.y, sp.origin3D.z)
             g.scale3D = SIMD3<Float>(sp.scale3D.x, sp.scale3D.y, sp.scale3D.z)
@@ -2215,11 +2253,10 @@ extension SceneRenderer {
             // 소비). 종전엔 어디서도 읽지 않아 저작자가 숨긴 파티클 시스템이 항상 렌더됐다.
             g.initialVisible = sp.visible
             g.hiddenByAncestor = sp.hiddenByAncestor
-            if let src = sp.visibleScript {
-                // detachedLayer: 파티클은 thisScene.layers 디스크립터에 없다 — 엔진 전용 thisLayer 를
-                // 줘야 `thisLayer.pause()`(WE IParticleSystem) 상태가 이 시스템에만 묶인다.
-                g.visibleEngine = makeScriptEngine(src, scriptPropsJSON: sp.visibleScriptProps,
-                                                   detachedLayer: true)
+            g.runtimeSlot = runtimeSlot
+            if let runtimeSlot, let src = sp.visibleScript {
+                g.visibleEngine = makeScriptEngine(src, layerName: sp.name, currentLayerIndex: runtimeSlot,
+                                                   scriptPropsJSON: sp.visibleScriptProps)
             }
             // REFRACT: 노멀맵(textures[1]) 로드 + refractAmount. 실패 시 refract 미설정 → identity 폴백(무크래시).
             if let mat = def.material, mat.refract, let normalName = mat.normalTextureName,
@@ -2233,6 +2270,7 @@ extension SceneRenderer {
             // 파이프라인을 선택(레이어 buildLayers 의 GPULayer.noInterp 배선과 동형).
             // C⑧a: 오브젝트 레벨 nointerpolation 오버라이드도 OR(레이어 경로와 동일 규약·근거).
             g.noInterp = sp.noInterpolation || resolveTextureNoInterpolation(def.material?.textureName, package: package)
+            g.customShader = buildParticleShader(g, package: package, device: device)
             // M(④): combos.FOG(기본 1) — encode3DParticles 가 pf3d_fog 파이프라인 선택에 사용.
             g.foggy = def.material?.foggy ?? true
             // C4-(ii): g_Overbright(기본 1) — encodeParticle/encodeRefractParticle/encode3DParticles 가 소비.
@@ -2259,7 +2297,8 @@ extension SceneRenderer {
         }
         for (i, sp) in doc.particles.enumerated() {
             let seed = UInt64(0x9E37_79B9_7F4A_7C15 &+ UInt64(i))
-            guard let parent = makeSystem(def: sp.def, seed: seed, sp: sp) else { continue }
+            guard let parent = makeSystem(def: sp.def, seed: seed, sp: sp,
+                                          runtimeSlot: runtimeSlot ?? (doc.layers.count + doc.texts.count + i)) else { continue }
             let parentIdx = out.count
             out.append(parent)
             appendChildren(of: sp.def, parentIdx: parentIdx, seed: seed, sp: sp, depth: 0)
@@ -2273,6 +2312,37 @@ extension SceneRenderer {
     /// additive: dst=one(가산), translucent: dst=oneMinusSrcAlpha(일반 over).
     /// nearest(감사 V07): 알베도 NoInterpolation 시스템 전용 — ParticleShaders.nearestSource(pf_main 샘플러만
     /// filter::nearest, 어드레스 모드 보존). false 면 기존 소스와 비트동일(무회귀).
+    /// Runtime creation can introduce the first particle or require a new material variant.
+    func ensureParticlePipelines(for systems: [GPUParticleSystem], device: MTLDevice) {
+        guard !systems.isEmpty else { return }
+        hasParticles = true
+        if is3D {
+            if particle3DAdditive == nil { particle3DAdditive = particle3DPipeline(additive: true, device: device) }
+            if particle3DTranslucent == nil { particle3DTranslucent = particle3DPipeline(additive: false, device: device) }
+            if particle3DFogAdditive == nil { particle3DFogAdditive = particle3DFogPipeline(additive: true, device: device) }
+            if particle3DFogTranslucent == nil { particle3DFogTranslucent = particle3DFogPipeline(additive: false, device: device) }
+            return
+        }
+        if additivePipeline == nil { additivePipeline = particlePipeline(additive: true, device: device) }
+        if translucentPipeline == nil { translucentPipeline = particlePipeline(additive: false, device: device) }
+        if systems.contains(where: { $0.noInterp }) {
+            if additiveNearestPipeline == nil {
+                additiveNearestPipeline = particlePipeline(additive: true, nearest: true, device: device)
+            }
+            if translucentNearestPipeline == nil {
+                translucentNearestPipeline = particlePipeline(additive: false, nearest: true, device: device)
+            }
+        }
+        if refractParticlePipeline == nil,
+           systems.contains(where: { $0.refract && $0.normalTexture != nil && !$0.blendAdditive }) {
+            refractParticlePipeline = refractParticlePipelineBuild(additive: false, device: device)
+        }
+        if refractParticlePipelineAdditive == nil,
+           systems.contains(where: { $0.refract && $0.normalTexture != nil && $0.blendAdditive }) {
+            refractParticlePipelineAdditive = refractParticlePipelineBuild(additive: true, device: device)
+        }
+    }
+
     func particlePipeline(additive: Bool, nearest: Bool = false, device: MTLDevice) -> MTLRenderPipelineState? {
         let src = nearest ? ParticleShaders.nearestSource : ParticleShaders.source
         guard let lib = try? WapleProfiler.compile(src, { try device.makeLibrary(source: src, options: nil) }) else { return nil }
@@ -2522,7 +2592,7 @@ extension SceneRenderer {
         guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
         let file = URL(fileURLWithPath: path)
         let maximumBytes = 64 * 1024 * 1024
-        for root in [project.folderURL, project.presetFolderURL].compactMap({ $0 }) {
+        for root in [project.folderURL, project.presetResourceRoot(for: propertyKey)].compactMap({ $0 }) {
             if let data = try? WallpaperPathSecurity.readRegularFile(file, in: root, maximumBytes: maximumBytes) {
                 return data
             }
@@ -2537,7 +2607,8 @@ extension SceneRenderer {
     }
 
     /// 텍스트 오브젝트 준비: 폰트 바이트(pkg→base-assets) + 스크립트 엔진 + 초기 텍스트 래스터.
-    func buildTexts(doc: SceneDocument, package: ScenePackage, device: MTLDevice) -> [GPUText] {
+    func buildTexts(doc: SceneDocument, package: ScenePackage, device: MTLDevice,
+                    runtimeSlot: Int? = nil) -> [GPUText] {
         var out: [GPUText] = []
         // F741(S-13): 텍스트 이펙트의 _rt_imageLayerComposite 바인드용 치환 맵(buildLayers 와 동일 규약).
         let compositeImageTextures = doc.layers.reduce(into: [Int: String]()) { acc, layer in
@@ -2549,7 +2620,7 @@ extension SceneRenderer {
             let fontData = isSystem ? nil : quietAssetData(t.font, package: package)
             if !isSystem && fontData == nil { NSLog("%@", "[Waple] text font missing (system fallback): \(t.font)") }
             // F743(S-34): JS 디스크립터 인덱스 = doc.layers.count + uid(sceneScriptLayers 의 이미지→텍스트 순서).
-            let descriptorIndex = doc.layers.count + uid
+            let descriptorIndex = (runtimeSlot ?? doc.layers.count) + uid
             // 씬 공유 컨텍스트 로드(top-level 사이드이펙트 실행). update 없는 스크립트는 텍스트 갱신에
             // 못 쓰므로 엔진 nil 취급(정적 텍스트 유지) — 로드 자체는 shared 통신을 위해 수행.
             let loaded = t.script.flatMap { makeScriptEngine($0, layerName: t.name.isEmpty ? nil : t.name,

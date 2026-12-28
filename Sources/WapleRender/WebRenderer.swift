@@ -24,10 +24,17 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMediaSettingsApplying, WallpaperFrameCapturing,
+public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMediaSettingsApplying, MediaPreparationReporting, WallpaperFrameCapturing,
                                 WKNavigationDelegate, WKScriptMessageHandler,
                                 NSWindowDelegate {
     public enum Mode { case web; case videoFallback }
+
+    private let preparation = MediaPreparation()
+    public var onPreparationEvent: (@MainActor (MediaPreparationEvent) -> Void)? {
+        get { preparation.handler }
+        set { preparation.handler = newValue }
+    }
+    public var supportsInteraction: Bool { mode == .web }
 
     public var onVideoEnded: (() -> Void)?
     /// Desktop mounts set this from the installed wallpaper's consent setting.
@@ -41,6 +48,7 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
         }
     }
     private let mode: Mode
+    private var cloneSource: URL?
     private var webView: WKWebView?
     /// 테스트 전용 접근자(JS 상태 검증).
     public var webViewForTesting: WKWebView? { webView }
@@ -67,12 +75,12 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     /// 사용자 음량(`volume`)은 그대로 두므로 음소거를 풀면 원래 값이 돌아온다.
     private var policyMuted = false
     private var audioOutputEnabled = true
-    private var effectiveMediaMuted: Bool { policyMuted || (mode == .videoFallback && !audioOutputEnabled) }
+    private var effectiveMediaMuted: Bool { policyMuted || !audioOutputEnabled }
+    private var audibleFrames: Set<String> = []
     /// `.videoFallback` 페이지에 현재 반영돼 있는 음량. 마운트 때 HTML 에 심고, 그 뒤
     /// `applyLiveMediaSettings(volume:rate:)` 가 라이브로 갱신할 때 함께 갱신한다
     /// (r2-H8 이전에는 마운트 시점 1회로 끝이라 이 값도 페이지도 설정 변경을 못 따라갔다).
-    /// 오디오 축이 "우리가 소리를 내는가" 를 이 값으로 정확히 답한다(`.web` 은 알 수 없어
-    /// 과대보고 — `isPlayingAudio` 주석).
+    /// 대체 재생은 감지한 출력과 이 음량을 함께 확인한다. 일반 웹은 페이지에서 출력 상태를 알린다.
     private var mountedVolume: Float = 0
     /// `.videoFallback` 페이지에 현재 반영돼 있는 배속(r3-M14). 음량과 같은 규약으로
     /// 마운트 시점에 심고 라이브 갱신을 따라간다. `.web` 에서는 쓰이지 않는다.
@@ -82,6 +90,7 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     private(set) var lastError: Error?
     private var userSelectedResourceOverrides: [String: String] = [:]
     private var presetResources: [String: URL] = [:]
+    private(set) var assetHandler: WallpaperSchemeHandler?
 
     public func hasStaleResourceGrants(id: String) -> Bool {
         let current = UserPropertyStore.resourceGrants(id: id)
@@ -166,12 +175,24 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
         }
         guard FileManager.default.fileExists(atPath: fileURL.path) else { throw RendererError.assetMissing }
 
+        cloneSource = fileURL.standardizedFileURL
+        preparation.begin()
         let config = WKWebViewConfiguration()
+        // A wallpaper cannot receive the initial user gesture. Policy mute and pause are injected
+        // at document start, independently of consent to receive the system spectrum.
+        config.mediaTypesRequiringUserActionForPlayback = []
         config.websiteDataStore = .nonPersistent()
-        config.setURLSchemeHandler(WallpaperSchemeHandler(rootURL: project.folderURL),
-                                   forURLScheme: WallpaperSchemeHandler.scheme)
+        let handler = WallpaperSchemeHandler(rootURL: project.folderURL)
+        assetHandler = handler
+        config.setURLSchemeHandler(handler, forURLScheme: WallpaperSchemeHandler.scheme)
         let ucc = WKUserContentController()
         ucc.addUserScript(WKUserScript(source: "window.__wapleMuted = \(effectiveMediaMuted);", injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        if mode == .videoFallback {
+            // Preparing an invisible, paused candidate still needs a bounded decode watchdog.
+            // The private wrapper is the only page that receives the unpaused timer.
+            ucc.addUserScript(WKUserScript(source: "window.__wapleDecodeTimer=window.setTimeout.bind(window);",
+                                           injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         ucc.addUserScript(WKUserScript(source: WebHardPauseJS.source,
                                        injectionTime: .atDocumentStart,
                                        forMainFrameOnly: false))
@@ -186,6 +207,10 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
         container.wantsLayer = true
         container.addSubview(web)
         self.webView = web
+        preparation.armTimeout { [weak self, weak web] in
+            guard let self, let web, self.webView === web else { return }
+            self.recordNavigationFailure(URLError(.timedOut), phase: "preparation")
+        }
 
         let encoded = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
         let base = "\(WallpaperSchemeHandler.scheme)://\(WallpaperSchemeHandler.host)/"
@@ -207,7 +232,8 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
             let mergedOverrides = UserPropertyStore.overrides(
                 id: project.userStateID,
                 presetOverrides: project.presetOverrides,
-                presetResourceRoot: project.presetFolderURL
+                presetResourceRoot: project.presetFolderURL,
+                presetResourceRoots: project.presetResourceRoots
             )
             projectRootURL = project.folderURL.standardizedFileURL
             userSelectedResourceOverrides = project.libraryUserStateID.map {
@@ -216,7 +242,7 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
             let effective = WallpaperProperties.applying(overrides: mergedOverrides, to: props).map { property in
                 guard ["directory", "file"].contains(property.type.lowercased()),
                       case .string(let value) = property.value else { return property }
-                if let root = project.presetFolderURL,
+                if let root = project.presetResourceRoot(for: property.key),
                    case .string(let path) = project.presetOverrides[property.key],
                    let allowed = WallpaperPathSecurity.containedFileURL(path, root: root),
                    allowed.path == value {
@@ -231,7 +257,27 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
                 redacted.value = .string("")
                 return redacted
             }
-            userPropertiesJSON = WallpaperProperties.weUserPropertiesJSON(effective)
+            // Keep native paths only on this side of the bridge for directory watches. The page
+            // receives origin-relative assets or isolated routes for user/preset selections.
+            let delivered = effective.map { property -> WallpaperProperty in
+                let type = property.type.lowercased()
+                guard type == "directory" || type == "file",
+                      case .string(let raw) = property.value, !raw.isEmpty else { return property }
+                let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                var result = property
+                result.value = .string("")
+                guard let file = resourceURL(for: property, rawPath: path, projectRoot: project.folderURL) else {
+                    return result
+                }
+                let grant = path.hasPrefix("/") && presetResources[property.key]?.path != path
+                    ? project.libraryUserStateID : nil
+                if let url = handler.registerResource(file, property: property.key, directory: type == "directory",
+                                                      grantID: grant) {
+                    result.value = .string(url)
+                }
+                return result
+            }
+            userPropertiesJSON = WallpaperProperties.weUserPropertiesJSON(delivered)
             // `uniqueKeysWithValues` 가 여기서는 안전하다 — 키가 구조적으로 유일하다:
             // `WallpaperProperties.parse`(:56-61)가 project.json 의 **JSON 객체**를 순회해 만들고
             // (`for (key, raw) in generalProperties`), `applying(overrides:to:)`(:146-153)는 `.map` 이라
@@ -306,7 +352,7 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     /// 조작 창: 데스크탑 WKWebView 의 라이브 미리보기(스냅샷 미러) + 실입력 프록시.
     /// 창에서의 마우스/휠/키 입력을 합성 DOM 이벤트로 데스크탑 인스턴스에 재게시 → 실시간 연동.
     public func openInteractionPanel() {
-        guard let web = webView else { return }
+        guard supportsInteraction, let web = webView else { return }
         if let existing = interactionWindow {
             // 닫힘(windowWillClose)으로 멈춘 미러 타이머 재시작(start 는 멱등).
             (existing.contentView as? WebInputProxyView)?.start()
@@ -403,9 +449,8 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
 
     public func setAudioOutputEnabled(_ enabled: Bool) {
         audioOutputEnabled = enabled
-        guard mode == .videoFallback else { return }
         setMutedJS(effectiveMediaMuted)
-        applyLiveMediaSettings(volume: mountedVolume, rate: mountedRate)
+        if mode == .videoFallback { applyLiveMediaSettings(volume: mountedVolume, rate: mountedRate) }
     }
 
     // MARK: - F820 라이브 반영 (r2-H8 · r3-M14)
@@ -418,9 +463,7 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     /// 마운트 시점 HTML 에 구워지므로 하단 바에서 음량을 바꿔도 **체크마크만 옮겨가고 소리는
     /// 그대로**였다. 배속은 그 위에 아예 심긴 적조차 없었다(r3-M14).
     ///
-    /// `.web` 은 대상이 아니다 — 웹 벽지의 소리는 페이지가 자기 설정으로 들고 있고
-    /// (`isPlayingAudio` 주석의 "`.web` 은 모른다"와 같은 이유), 하단 바도 그 유형에는 음량
-    /// 컨트롤 자체를 열지 않는다(`NowPlayingSubtitle.showsVolumeControl` = video·scene).
+    /// 일반 웹은 페이지가 자체적으로 음량과 속도를 관리한다.
     public func applyLiveMediaSettings(volume: Float, rate: Float) {
         guard mode == .videoFallback, let webView else { return }
         mountedVolume = max(0, min(1, volume))
@@ -467,21 +510,11 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
         """
     }
 
-    /// 오디오 축의 뺄셈 항.
-    ///
-    /// `.videoFallback` 은 **정확하다** — 페이지에 심은 음량이 0 이면 `<video muted>` 라 소리가
-    /// 날 수 없다. `VideoSettings.volume` 의 기본값이 0 이므로 흔한 경우가 정확한 쪽이다.
-    ///
-    /// `.web` 은 **모른다.** WKWebView 에 "지금 소리를 내는가" 를 묻는 공개 API 가 없고, JS 로
-    /// 물으면 비동기라 이 동기 프로퍼티에 담을 수 없다. 그래서 과대보고한다 — 그 결과는
-    /// "웹 벽지가 떠 있는 동안 오디오 축이 안 켜진다"(= stage 2 의 현행 동작)이고,
-    /// 과소보고했을 때의 결과인 되먹임(스스로를 멈춤)보다 낫다.
+    /// Output is independent of permission to *receive* system audio. The document reports changes
+    /// in active media tracks and measured Web Audio output. Empty pages and muted videos stay quiet.
     public var isPlayingAudio: Bool {
-        guard webView != nil, !isEffectivelyPaused, !policyMuted else { return false }
-        switch mode {
-        case .videoFallback: return mountedVolume > 0 && audioOutputEnabled
-        case .web: return true
-        }
+        guard webView != nil, !isEffectivelyPaused, !effectiveMediaMuted else { return false }
+        return !audibleFrames.isEmpty && (mode != .videoFallback || mountedVolume > 0)
     }
 
     private func synchronizeEffectivePause(forceJavaScript: Bool = false) {
@@ -542,6 +575,9 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     // 조용히 지나가지 않는다. **이 어노테이션을 지우려면 위 두 테스트를 반드시 돌려라.**
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, Self.isAllowedTopFrameURL(webView.url) else { return }
+        // An HTML wrapper can finish while its movie is undecodable. It reports loadeddata separately.
+        if mode == .web { preparation.ready() }
+        guard webView === self.webView else { return }
         synchronizeEffectivePause(forceJavaScript: isEffectivelyPaused)
         // The frame scripts are installed at document start. Synchronize policy changes made during load.
         setMutedJS(effectiveMediaMuted)
@@ -567,6 +603,7 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === self.webView, Self.isAllowedTopFrameURL(webView.url) else { return }
         documentGeneration &+= 1
+        audibleFrames.removeAll()
         pendingFetchAll = false
         directoryWatchTimer?.invalidate(); directoryWatchTimer = nil
         directorySnapshots.removeAll()
@@ -589,12 +626,32 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     /// 이 클래스만 `didFail*` 구현이 0건이라, WebKit 이 실패하면 **검은 화면 + 무표시** 였다.
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                         withError error: Error) {
+        guard webView === self.webView else { return }
         recordNavigationFailure(error, phase: "provisional")
     }
 
     /// 커밋 **후** 실패(문서 로드 중단).
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
         recordNavigationFailure(error, phase: "navigation")
+    }
+
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        recordNavigationFailure(URLError(.cannotLoadFromNetwork), phase: "web content process")
+    }
+
+    // A custom scheme may return a main-document 404 followed by didFinish. Reject the response
+    // before accepting the empty error page. Missing subresources do not fail an otherwise valid page.
+    public func webView(_ webView: WKWebView,
+                        decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        guard webView === self.webView else { return .cancel }
+        if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse,
+           !(200..<400).contains(response.statusCode) {
+            recordNavigationFailure(URLError(.badServerResponse), phase: "HTTP \(response.statusCode)")
+            return .cancel
+        }
+        return .allow
     }
 
     /// 실패 기록 + 표면화 한 자리.
@@ -610,6 +667,8 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
         let ns = error as NSError
         guard !(ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled) else { return }
         lastError = error
+        audibleFrames.removeAll()
+        guard preparation.fail(error) else { return }
         NSLog("%@", "[Waple] web wallpaper \(phase) failed: \(error)")
         NotificationCenter.default.post(name: .wapleWebWallpaperFailed, object: nil,
                                         userInfo: ["error": error])
@@ -657,7 +716,15 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
         guard controller === webView?.configuration.userContentController,
               Self.isAllowedBridgeMessage(message, topURL: webView?.url) else { return }
         guard let dict = message.body as? [String: Any], let type = dict["type"] as? String else { return }
-        if type == "videoEnded", mode == .videoFallback, message.frameInfo.isMainFrame {
+        if type == "audioOutput", let id = dict["frame"] as? String, id.utf8.count <= 96,
+           let active = dict["active"] as? Bool {
+            if active && audibleFrames.count < 128 { audibleFrames.insert(id) }
+            else if !active { audibleFrames.remove(id) }
+        } else if type == "videoReady", mode == .videoFallback, message.frameInfo.isMainFrame {
+            preparation.ready()
+        } else if type == "videoFailed", mode == .videoFallback, message.frameInfo.isMainFrame {
+            recordNavigationFailure(RendererError.unsupportedCodec, phase: "video decode")
+        } else if type == "videoEnded", mode == .videoFallback, message.frameInfo.isMainFrame {
             onVideoEnded?()
         } else if type == "audioListen", allowsWebMedia {
             hasAudioListener = true
@@ -949,13 +1016,15 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     }
 
     private func deliverRandomFileResponse(requestID: String, propertyName: String, filePath: String) {
-        let js = "window.__wapleRandomFileResponse && window.__wapleRandomFileResponse(\(Self.jsStringLiteral(requestID)), \(Self.jsStringLiteral(propertyName)), \(Self.jsStringLiteral(filePath)));"
+        let url = assetHandler?.assetURL(filePath: filePath, property: propertyName) ?? ""
+        let js = "window.__wapleRandomFileResponse && window.__wapleRandomFileResponse(\(Self.jsStringLiteral(requestID)), \(Self.jsStringLiteral(propertyName)), \(Self.jsStringLiteral(url)));"
         webView?.evaluateJavaScript(js) { _, error in
             if let error { NSLog("%@", "[Waple] random file callback failed: \(error)") }
         }
     }
 
     private func deliverDirectoryFilesAddedOrChanged(propertyName: String, files: [String]) {
+        let files = files.compactMap { assetHandler?.assetURL(filePath: $0, property: propertyName) }
         let js = "window.__wapleDirectoryFilesAddedOrChanged && window.__wapleDirectoryFilesAddedOrChanged(\(Self.jsStringLiteral(propertyName)), \(Self.jsArrayLiteral(files)));"
         webView?.evaluateJavaScript(js) { _, error in
             if let error { NSLog("%@", "[Waple] directory fetchall callback failed: \(error)") }
@@ -963,6 +1032,7 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     }
 
     private func deliverDirectoryFilesRemoved(propertyName: String, files: [String]) {
+        let files = files.compactMap { assetHandler?.assetURL(filePath: $0, property: propertyName) }
         let js = "window.__wapleDirectoryFilesRemoved && window.__wapleDirectoryFilesRemoved(\(Self.jsStringLiteral(propertyName)), \(Self.jsArrayLiteral(files)));"
         webView?.evaluateJavaScript(js) { _, error in
             if let error { NSLog("%@", "[Waple] directory removal callback failed: \(error)") }
@@ -1050,6 +1120,9 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
     }
 
     public func teardown() {
+        preparation.cancel()
+        cloneSource = nil
+        audibleFrames.removeAll()
         documentGeneration &+= 1
         pendingFetchAll = false
         directoryWatchTimer?.invalidate(); directoryWatchTimer = nil
@@ -1079,7 +1152,11 @@ public final class WebRenderer: NSObject, @MainActor WallpaperRenderer, LiveMedi
         fetchAllPropertyKeys = []
         userSelectedResourceOverrides = [:]
         presetResources = [:]
+        assetHandler?.revokeResources()
+        assetHandler = nil
         projectRootURL = nil
+        webView?.navigationDelegate = nil
+        webView?.stopLoading()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "waple")
         webView?.removeFromSuperview()
         webView = nil
@@ -1092,4 +1169,30 @@ extension Notification.Name {
     /// 앱 계층(`AppDelegate`)이 구독해 배너로 표면화한다 — 종전엔 이 축의 발행자가 아예 없었다.
     /// 취소(`NSURLErrorCancelled`)는 발행하지 않는다(`recordNavigationFailure` 주석).
     public static let wapleWebWallpaperFailed = Notification.Name("wapleWebWallpaperFailed")
+}
+
+extension WebRenderer: ClonePlaybackSynchronizing {
+    @MainActor public func synchronizePlayback(with leader: WallpaperRenderer) {
+        guard mode == .videoFallback, let leader = leader as? WebRenderer, leader !== self,
+              leader.mode == .videoFallback, let cloneSource, cloneSource == leader.cloneSource,
+              let web = webView, let source = leader.webView,
+              !isEffectivelyPaused, !leader.isEffectivelyPaused else { return }
+        let generation = documentGeneration, sourceGeneration = leader.documentGeneration
+        source.evaluateJavaScript("document.querySelector('video')?.currentTime") {
+            [weak self, weak leader, weak web, weak source] value, _ in
+            guard let self, let leader, let web, let source,
+                  self.webView === web, leader.webView === source,
+                  self.documentGeneration == generation, leader.documentGeneration == sourceGeneration,
+                  !self.isEffectivelyPaused, !leader.isEffectivelyPaused,
+                  let target = value as? Double, target.isFinite, target >= 0 else { return }
+            web.evaluateJavaScript("""
+            (function(t) {
+                var v = document.querySelector('video');
+                if (v && !v.seeking && v.readyState >= 1 && Math.abs(v.currentTime - t) > 1/30) {
+                    v.currentTime = t;
+                }
+            })(\(target));
+            """)
+        }
+    }
 }

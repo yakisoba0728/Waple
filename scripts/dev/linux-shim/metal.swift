@@ -390,6 +390,8 @@ public protocol MTLDevice: AnyObject {
     var hasUnifiedMemory: Bool { get }
     /// 실제: `var supportsBCTextureCompression: Bool { get }` (macOS 11+)
     var supportsBCTextureCompression: Bool { get }
+    /// 실제: `func supportsTextureSampleCount(_ sampleCount: Int) -> Bool`
+    func supportsTextureSampleCount(_ sampleCount: Int) -> Bool
     func makeCommandQueue() -> MTLCommandQueue?
     func makeBuffer(length: Int, options: MTLResourceOptions) -> MTLBuffer?
     func makeBuffer(bytes pointer: UnsafeRawPointer, length: Int, options: MTLResourceOptions) -> MTLBuffer?

@@ -119,6 +119,20 @@ final class UserPropertyStoreTests: XCTestCase {
         XCTAssertEqual(raw["grain"] as? Double, 0.5, "preset 이 project 기본값을 이겨야")
     }
 
+    func testUninstallRevokesBothPermissionsWithoutChangingPropertyReset() {
+        defer { UserPropertyStore.resetPermissions(id: id) }
+        UserPropertyStore.setAllowsWebMedia(true, id: id)
+        UserPropertyStore.setAllowsSceneScripts(true, id: id)
+        UserPropertyStore.reset(id: id)
+        XCTAssertTrue(UserPropertyStore.allowsWebMedia(id: id))
+        XCTAssertTrue(UserPropertyStore.allowsSceneScripts(id: id))
+        UserPropertyStore.set(.number(3), key: "grain", id: id)
+        UserPropertyStore.resetPermissions(id: id)
+        XCTAssertFalse(UserPropertyStore.allowsWebMedia(id: id))
+        XCTAssertFalse(UserPropertyStore.allowsSceneScripts(id: id))
+        XCTAssertEqual(UserPropertyStore.overrides(id: id)["grain"], .number(3))
+    }
+
     func testPresetRelativeResourceOverridesResolveAgainstPresetRoot() throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("waple-preset-root-\(UUID().uuidString)", isDirectory: true)

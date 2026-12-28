@@ -12,6 +12,7 @@ public struct SceneScriptLayerDescriptor {
     public var angles: SIMD3<Float>
     public var size: SIMD2<Float>
     public var solid: Bool
+    public var isParticle = false
     public var text: String
     /// scene.json objects[] 의 id — JS 측 parent 체인 배선(F711)에 사용. 0 = 미지정(배선 안 함, 무회귀).
     public var id: Int
@@ -273,6 +274,7 @@ public final class SceneScriptContext {
                            Double(l.angles.z) * toDegrees],
                 "size": [Double(l.size.x), Double(l.size.y)],
                 "solid": l.solid,
+                "isParticle": l.isParticle,
                 "text": l.text,
                 "id": l.id,
                 "parentId": l.parentId ?? NSNull(),
@@ -563,12 +565,12 @@ public final class TextScriptEngine {
     /// SnapshotPipeline.pinRenderSettings 가 캡처 동안만 핀(defer 복원). 인자 있는 `new Date(ms)` 등은 불변.
     /// S4①(2026-07-27): 로컬 getter(getHours 등)는 KST(UTC+9) 고정 오프셋으로 계산 — 캡처를 실행하는
     /// 머신의 시스템 TZ 와 무관하게 동일 픽셀을 낸다(dateOverrideJS 참고, 실측 근거는 그쪽 주석).
-    /// nonisolated(unsafe): 캡처 결정성 핀 3종(이것·captureRandomSeed·isScreensaver)은
-    /// **컨텍스트 생성 전에 한 번 쓰고 그 뒤로는 읽기만** 하는 프로세스 전역 스위치다
-    /// (SnapshotPipeline.pinRenderSettings 가 캡처 직전 설정 → defer 로 복원, 그 사이 캡처는
-    /// 단일 스레드로 순차 진행). 락도 액터도 그 계약을 대신하지 못한다 — 계약을 깨는 건
-    /// "캡처 중에 다른 스레드가 핀을 바꾸는" 경우인데 그건 결정성 자체가 무의미해지는 사용이다.
-    nonisolated(unsafe) public static var captureDateEpochMillis: Double?
+    /// 캡처는 한 스레드에서 마운트부터 해제까지 동기 실행한다. 다른 스레드에서 준비하는
+    /// 라이브 장면에 시각이나 난수 시드가 흘러가지 않도록 현재 스레드에만 저장한다.
+    public static var captureDateEpochMillis: Double? {
+        get { (Thread.current.threadDictionary["Waple.captureDateEpochMillis"] as? NSNumber)?.doubleValue }
+        set { Thread.current.threadDictionary["Waple.captureDateEpochMillis"] = newValue.map { NSNumber(value: $0) } }
+    }
 
     /// F1-nondet(2026-07-28): 캡처/스냅샷 결정성 훅 — 설정 시 JSContext 의 전역 `Math.random`을 이 시드
     /// 기반 결정적 PRNG(mulberry32)로 치환. nil(프로덕션 기본) = 실 Math.random 유지(진짜 WE 는 최초
@@ -581,7 +583,10 @@ public final class TextScriptEngine {
     /// 자기-일관성 셀프체크가 비결정으로 잡았다(bbox x66-304·y184-240, 480×270 캔버스 — 음악 플레이어
     /// 라운드코너 배경 tint). Date/파티클 시드와 동일 철학(SnapshotPipeline "결정성 확보" 규약) —
     /// SnapshotPipeline.pinRenderSettings 가 캡처 동안만 고정 상수로 핀(defer 복원).
-    nonisolated(unsafe) public static var captureRandomSeed: UInt64?
+    public static var captureRandomSeed: UInt64? {
+        get { (Thread.current.threadDictionary["Waple.captureRandomSeed"] as? NSNumber)?.uint64Value }
+        set { Thread.current.threadDictionary["Waple.captureRandomSeed"] = newValue.map { NSNumber(value: $0) } }
+    }
 
     /// captureRandomSeed 주입용 JS: 전역 Math.random 을 mulberry32(순수 결정적, 암호학 강도 불필요 —
     /// 캡처 재현성만 목적) 로 교체. 시드는 32비트로 접어 넣는다(algorithm 자체가 32비트 상태).
@@ -661,6 +666,8 @@ public final class TextScriptEngine {
     /// 이 엔진의 스크립트가 본 `thisLayer` 객체 — layerPlaying 이 여기서 __waplePlaying 을 읽는다.
     /// 공유 컨텍스트는 IIFE 가 되돌려주는 값, 단독 컨텍스트는 전역 thisLayer.
     private var thisLayerValue: JSValue?
+    // Scene and audio scripts may borrow thisLayer as a fallback. They do not belong to that slot.
+    private(set) var descriptorIndex: Int?
     /// G-C4-01: 이 엔진의 스크립트가 본 `thisObject` 객체(= 바인딩된 프로퍼티의 소유 객체).
     /// owner == .layer 면 thisLayerValue 와 같은 객체다.
     private var thisObjectValue: JSValue?
@@ -826,6 +833,7 @@ public final class TextScriptEngine {
                  detachedLayer: Bool = false, owner: ScriptOwner = .layer) {
         guard Self.passesPracticalSafetyChecks(script) else { return nil }
         let ctx = scene.context
+        descriptorIndex = currentLayerIndex
         context = ctx
         self.owner = owner
         var hadException = false
@@ -2471,6 +2479,10 @@ public final class TextScriptEngine {
             if (!Object.prototype.hasOwnProperty.call(cfg, k)) { continue; }
             var v = cfg[k];
             if (k === 'name' || v === undefined || v === null) { continue; }
+            if (v && typeof v === 'object' && Object.prototype.hasOwnProperty.call(v, 'value')) { v = v.value; }
+            if (typeof v === 'string' && (__wapleLayerConfigVec3[k] === 1 || __wapleLayerConfigVec2[k] === 1)) {
+                v = v.trim().split(/[ ,]+/).map(Number);
+            }
             if (__wapleLayerConfigVec3[k] === 1) {
                 l[k] = (v instanceof Array) ? __vec3FromArray(v, [0, 0, 0]) : new Vec3(v);
             } else if (__wapleLayerConfigVec2[k] === 1) {
@@ -2532,7 +2544,7 @@ public final class TextScriptEngine {
             getLayer: function(i) {
                 if (typeof i === 'string') {
                     for (var n = 0; n < this.layers.length; n += 1) {
-                        if (this.layers[n].name === i) { return this.layers[n]; }
+                        if (!this.layers[n].__wapleDestroyed && this.layers[n].name === i) { return this.layers[n]; }
                     }
                     if (this.__soundLayers[i]) { return this.__soundLayers[i]; }   // 사운드 레이어 이름 매칭(트리거)
                     var byId = this.getLayerByID(i);                               // 실물 문자열 폴백: 이름 → id
@@ -2560,18 +2572,18 @@ public final class TextScriptEngine {
             getLayerIndex: function(l) {
                 if (typeof l === 'string') {
                     for (var n = 0; n < this.layers.length; n += 1) {
-                        if (this.layers[n].name === l) { return n; }
+                        if (!this.layers[n].__wapleDestroyed && this.layers[n].name === l) { return n; }
                     }
                     return -1;
                 }
                 if (typeof l === 'number') {
-                    return (isFinite(l) && l >= 0 && l < this.layers.length) ? Math.floor(l) : -1;
+                    return (isFinite(l) && l >= 0 && l < this.layers.length && !this.layers[Math.floor(l)].__wapleDestroyed) ? Math.floor(l) : -1;
                 }
                 var idx = this.layers.indexOf(l);
-                return idx < 0 ? -1 : idx;
+                return idx < 0 || l.__wapleDestroyed ? -1 : idx;
             },
             enumerateLayers: function() {
-                var out = this.layers.slice();
+                var out = this.layers.filter(function(item) { return !item.__wapleDestroyed; });
                 var hasNamed = false;
                 for (var i = 0; i < out.length; i += 1) {
                     if (out[i].name) { hasNamed = true; break; }
@@ -2648,7 +2660,7 @@ public final class TextScriptEngine {
                 var key = String(id);
                 for (var i = 0; i < this.layers.length; i += 1) {
                     var lid = this.layers[i].__wapleId;
-                    if (lid && String(lid) === key) { return this.layers[i]; }
+                    if (!this.layers[i].__wapleDestroyed && lid && String(lid) === key) { return this.layers[i]; }
                 }
                 return null;
             },
@@ -2721,6 +2733,7 @@ public final class TextScriptEngine {
         l.angles = __vec3FromArray(d.angles, [0, 0, 0]);
         l.size = __vec2FromArray(d.size, [1, 1]);
         l.solid = !!d.solid;
+        l.__wapleIsParticle = !!d.isParticle;
         l.text = String(d.text || '');
         l.__wapleId = (typeof d.id === 'number') ? d.id : 0;              // F711: parent 체인 배선용
         l.__wapleParentId = (typeof d.parentId === 'number') ? d.parentId : null;
@@ -2841,7 +2854,7 @@ public final class TextScriptEngine {
         var n = Math.min(descriptors.length, thisScene.layers.length - start);
         for (var i = 0; i < n; i += 1) {
             var d = descriptors[i], l = thisScene.layers[start + i];
-            if (!d || !l) { continue; }
+            if (!d || !l || l.__wapleDestroyed) { continue; }
             l.visible = d.visible !== false;
             l.alpha = __num(d.alpha, l.alpha);
             __assignVec(l.origin, d.origin);

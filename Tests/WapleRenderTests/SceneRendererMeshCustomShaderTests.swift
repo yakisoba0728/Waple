@@ -21,6 +21,104 @@ final class SceneRendererMeshCustomShaderTests: XCTestCase {
     /// 마지막 줄이 리터럴 `XCTAssertTrue(true)` 였다. 무엇이 깨져도 초록인 테스트였다.
     /// 같은 파일에 이미 있는 `staticQuadMDL(materialPath:)` 로 실제 메시를 만들고, 커스텀 프래그먼트가
     /// **알베도를 뒤집어**(albedo 빨강 → 출력 초록) 내도록 해서 스톡 폴백(Mesh3DShaders)과 구분한다.
+    func testNamedReflectionSamplesOnlyReflectedMeshesAcrossTheGroundPlane() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal") }
+        let scene = #"""
+        {"general":{"fov":50,"clearcolor":"0 0 0"},"camera":{"eye":"0 0 3","center":"0 0 0","up":"0 1 0"},
+         "objects":[
+          {"id":1,"model":"models/red.mdl","origin":"0 0.56 0","scale":"0.25 0.25 1","reflected":true},
+          {"id":2,"model":"models/blue.mdl","origin":"0 -0.56 0","scale":"0.25 0.25 1"},
+          {"id":3,"model":"models/grid.mdl","origin":"0 0 0","scale":"2 2 1"}]}
+        """#
+        let material = #"{"passes":[{"shader":"mirror","depthtest":"disabled","textures":["grid/grid","_rt_Reflection"]}]}"#
+        let vertex = """
+        uniform mat4 g_ModelViewProjectionMatrix;
+        attribute vec3 a_Position;
+        attribute vec2 a_TexCoord;
+        varying vec2 v_TexCoord;
+        void main(){ gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix); v_TexCoord=a_TexCoord; }
+        """
+        let fragment = """
+        uniform sampler2D g_Texture0;
+        uniform sampler2D g_Texture1;
+        varying vec2 v_TexCoord;
+        void main(){
+            vec3 bottom=texSample2D(g_Texture1, vec2(0.5,0.7)).rgb;
+            vec3 top=texSample2D(g_Texture1, vec2(0.5,0.3)).rgb;
+            gl_FragColor=vec4(bottom.r,top.r+top.b,texSample2D(g_Texture0,v_TexCoord).b,1.0);
+        }
+        """
+        let png = try XCTUnwrap(OffscreenCapture.png(rgba: [0,128,0,255,0,128,0,255], width: 2, height: 1))
+        let value = try project(files: [
+            ("scene.json", Data(scene.utf8)),
+            ("models/red.mdl", staticQuadMDL(materialPath: "materials/red.json")),
+            ("models/blue.mdl", staticQuadMDL(materialPath: "materials/blue.json")),
+            ("models/grid.mdl", staticQuadMDL(materialPath: "materials/grid.json")),
+            ("materials/red.json", Data(#"{"passes":[{"textures":["red"],"combos":{"LIGHTING":0}}]}"#.utf8)),
+            ("materials/blue.json", Data(#"{"passes":[{"textures":["blue"],"combos":{"LIGHTING":0}}]}"#.utf8)),
+            ("materials/grid.json", Data(material.utf8)), ("materials/red.tex", solidTex(255,0,0)),
+            ("materials/blue.tex", solidTex(0,0,255)), ("materials/grid/grid.png", png),
+            ("shaders/mirror.vert", Data(vertex.utf8)), ("shaders/mirror.frag", Data(fragment.utf8))
+        ], id: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: value.folderURL) }
+        let renderer = SceneRenderer()
+        defer { renderer.teardown() }
+        try renderer.mountOffscreen(project: value)
+        let mesh = try XCTUnwrap(renderer.meshRenderables.last?.meshes.first)
+        XCTAssertNotNil(mesh.customShader)
+        XCTAssertEqual(mesh.texture.width, 2)
+        let url = try XCTUnwrap(renderer.captureFrames(width: 64, height: 64, times: [0], toDir: value.folderURL).first)
+        let image = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)))
+        let color = try XCTUnwrap(image.colorAt(x: 32, y: 32))
+        XCTAssertGreaterThan(color.redComponent, 0.8)
+        XCTAssertLessThan(color.greenComponent, 0.1, "Only the reflected upper object should contribute at the lower sample")
+        XCTAssertLessThan(color.blueComponent, 0.1, "The uncompressed albedo must take precedence over the white placeholder")
+    }
+
+    func testLowercaseMeshComboDisablesBoundSamplerBeforeAutoDetection() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal") }
+        let scene = #"""
+        {"general":{"fov":50,"clearcolor":"0 0 0"},"camera":{"eye":"0 0 3","center":"0 0 0","up":"0 1 0"},
+         "objects":[{"model":"models/quad.mdl","origin":"0 0 0"}]}
+        """#
+        let material = #"{"passes":[{"shader":"explicit","combos":{"mask":0},"textures":["base","aux"]}]}"#
+        let vertex = """
+        uniform mat4 g_ModelViewProjectionMatrix;
+        attribute vec3 a_Position;
+        attribute vec2 a_TexCoord;
+        varying vec2 v_TexCoord;
+        void main(){ gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix); v_TexCoord=a_TexCoord; }
+        """
+        let fragment = """
+        varying vec2 v_TexCoord;
+        uniform sampler2D g_Texture0;
+        uniform sampler2D g_Texture1; // {"combo":"MASK"}
+        void main(){
+        #if MASK
+            gl_FragColor=texSample2D(g_Texture1,v_TexCoord);
+        #else
+            gl_FragColor=vec4(0.0,1.0,0.0,1.0);
+        #endif
+        }
+        """
+        let value = try project(files: [
+            ("scene.json", Data(scene.utf8)), ("models/quad.mdl", staticQuadMDL()),
+            ("materials/quad.json", Data(material.utf8)), ("materials/base.tex", solidTex(0,0,255)),
+            ("materials/aux.tex", solidTex(255,0,0)), ("shaders/explicit.vert", Data(vertex.utf8)),
+            ("shaders/explicit.frag", Data(fragment.utf8))
+        ], id: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: value.folderURL) }
+        let renderer = SceneRenderer()
+        defer { renderer.teardown() }
+        try renderer.mountOffscreen(project: value)
+        XCTAssertNotNil(renderer.meshRenderables.first?.meshes.first?.customShader)
+        let url = try XCTUnwrap(renderer.captureFrames(width: 64, height: 64, times: [0], toDir: value.folderURL).first)
+        let image = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)))
+        let color = try XCTUnwrap(image.colorAt(x: 32, y: 32))
+        XCTAssertGreaterThan(color.greenComponent, 0.8)
+        XCTAssertLessThan(color.redComponent + color.blueComponent, 0.1)
+    }
+
     func testMeshCustomShaderBuildsPipeline() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal") }
         let scene = """

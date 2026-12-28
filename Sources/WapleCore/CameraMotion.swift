@@ -527,3 +527,57 @@ public enum CameraMotion {
         return FrameOutput(pose: pose, fovDegrees: fov, focus: focus, parallaxUniform: uniform)
     }
 }
+
+extension CameraMotion {
+    /// A seekable version of the path clock. Live rendering, clones and captures can enter at an
+    /// arbitrary time. Keep the strict "elapsed > end" boundary of advanced(paths:state:dt:segmentEnd:).
+    public struct Timeline {
+        public let paths: [CameraPath]
+        private let ends: [Double]
+
+        public init?(paths: [CameraPath]) {
+            guard !paths.isEmpty else { return nil }
+            var ends = [Double]()
+            var total: Double = 0
+            for path in paths {
+                guard path.duration.isFinite, path.duration > 0, !path.transforms.isEmpty else { return nil }
+                var previous: Float = -1
+                for frame in path.transforms {
+                    guard frame.timestamp.isFinite, frame.timestamp >= 0,
+                          frame.timestamp > previous else { return nil }
+                    previous = frame.timestamp
+                }
+                let end = total + Double(CameraMotion.effectivePathDuration(path))
+                guard end.isFinite, end > total else { return nil }
+                ends.append(end)
+                total = end
+            }
+            self.paths = paths
+            self.ends = ends
+        }
+
+        public func state(at time: Float) -> CameraPathState? {
+            guard time.isFinite, time >= 0, let total = ends.last else { return nil }
+            let remainder = Double(time).truncatingRemainder(dividingBy: total)
+            let position = time > 0 && remainder == 0 ? total : remainder
+            var lower = 0, upper = ends.count - 1
+            while lower < upper {
+                let middle = (lower + upper) / 2
+                if position > ends[middle] { lower = middle + 1 } else { upper = middle }
+            }
+            let pathIndex = lower
+            let elapsed = Float(position - (pathIndex == 0 ? 0 : ends[pathIndex - 1]))
+            let frames = paths[pathIndex].transforms
+            lower = 0; upper = frames.count - 1
+            while lower < upper {
+                let middle = (lower + upper + 1) / 2
+                if elapsed > frames[middle].timestamp { lower = middle } else { upper = middle - 1 }
+            }
+            return CameraPathState(pathIndex: pathIndex, transformIndex: lower, elapsed: elapsed)
+        }
+
+        public func pose(at time: Float) -> CameraPose? {
+            state(at: time).flatMap { CameraMotion.sample(paths: paths, state: $0)?.pose }
+        }
+    }
+}

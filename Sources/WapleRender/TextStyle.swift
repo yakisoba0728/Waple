@@ -15,6 +15,7 @@ extension TextRasterizer {
         public var opaqueBackground = false
         public var backgroundColor = SIMD3<Float>(repeating: 0)
         public var backgroundBrightness: Float = 1
+        public var msdf = false
         public var blur = false
         public var blurSize: Float = 6
         public var dropShadow = false
@@ -35,6 +36,7 @@ extension TextRasterizer {
             opaqueBackground = layer.opaqueBackground
             backgroundColor = SIMD3(layer.backgroundColor.x, layer.backgroundColor.y, layer.backgroundColor.z)
             backgroundBrightness = layer.backgroundBrightness.isFinite ? layer.backgroundBrightness : 1
+            msdf = layer.msdf
             blur = layer.blur
             blurSize = layer.blurSize
             dropShadow = layer.dropShadow
@@ -95,8 +97,7 @@ extension TextRasterizer {
 }
 
 enum TextBitmapStyle {
-    /// shortcut: bitmap convolution approximates WE's distance-field blur; replace this
-    /// branch when the independent MSDF generator and median-sampling pipeline are validated.
+    /// Fallback for bitmap-only fonts and outlines exceeding the distance-field work budget.
     static func blur(_ pixels: Data, width: Int, height: Int, radius: Float) -> Data {
         guard radius.isFinite, radius > 0 else { return pixels }
         var source = pixels

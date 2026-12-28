@@ -1,11 +1,20 @@
 // 리눅스용 **QuartzCore 대역 선언**(shim). 타입체크 전용. 배경·규약은 `metal.swift` 머리말 참조.
 @_exported import CoreGraphics
 
+public struct CALayerContentsGravity: RawRepresentable, Equatable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let resize = Self(rawValue: "resize")
+    public static let resizeAspect = Self(rawValue: "resizeAspect")
+    public static let resizeAspectFill = Self(rawValue: "resizeAspectFill")
+}
+
 /// 실제: `open class CALayer: NSObject { open var isGeometryFlipped: Bool
 ///        open var contents: Any?; open var contentsScale: CGFloat; open var frame: CGRect
 ///        open var bounds: CGRect; open var backgroundColor: CGColor?; ... }`
 open class CALayer: NSObject {
     public var isGeometryFlipped: Bool = false
+    public var contentsGravity: CALayerContentsGravity = .resize
     public var contents: Any?
     public var contentsScale: CGFloat = 1
     public var frame: CGRect = .zero

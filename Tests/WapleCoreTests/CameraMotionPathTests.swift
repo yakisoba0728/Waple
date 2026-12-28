@@ -43,6 +43,36 @@ final class CameraMotionPathTests: XCTestCase {
                             up: Vec3(x: 0, y: 1, z: 0)),
     ])
 
+    func testSeekPreservesStrictEndsTheShortenedLastHoldAndMultipleWraps() throws {
+        let timeline = try XCTUnwrap(CameraMotion.Timeline(paths: [Self.arsenal, Self.demonCore, Self.neonSunset]))
+        XCTAssertEqual(timeline.state(at: 30), CameraPathState(pathIndex: 0, transformIndex: 0, elapsed: 30))
+        XCTAssertEqual(timeline.state(at: 31), CameraPathState(pathIndex: 1, transformIndex: 0, elapsed: 1))
+        XCTAssertEqual(timeline.state(at: 70), CameraPathState(pathIndex: 1, transformIndex: 0, elapsed: 40))
+        XCTAssertEqual(timeline.state(at: 290), CameraPathState(pathIndex: 1, transformIndex: 1, elapsed: 260))
+        XCTAssertEqual(timeline.state(at: 291), CameraPathState(pathIndex: 2, transformIndex: 0, elapsed: 1))
+        XCTAssertEqual(timeline.state(at: 590), CameraPathState(pathIndex: 2, transformIndex: 0, elapsed: 5))
+        XCTAssertEqual(timeline.state(at: 591), CameraPathState(pathIndex: 0, transformIndex: 0, elapsed: 1))
+        XCTAssertNil(timeline.state(at: .nan))
+        XCTAssertNotNil(timeline.state(at: .greatestFiniteMagnitude))
+    }
+
+    func testPathParsingDiscardsUnorderedTransformsAndUsesPackageBeforeBaseAsset() throws {
+        let scene = #"{"camera":{"paths":["../escape.json","scripts/valid.json","scripts/base.json"]}}"#
+        let frame = #"{"eye":"0 0 1","center":"0 0 0","up":"0 1 0","timestamp":0}"#
+        let bundled = """
+        {"paths":[{"duration":20,"transforms":[\(frame),\(frame)]},{"duration":5,"transforms":[\(frame)]}]}
+        """
+        let base = """
+        {"paths":[{"duration":11,"transforms":[\(frame)]}]}
+        """
+        let pkg = ScenePackage.assemble([("scene.json", Data(scene.utf8)), ("scripts/valid.json", Data(bundled.utf8))])
+        let doc = try SceneDocument.parse(package: pkg, assets: { path in
+            XCTAssertEqual(path, "scripts/base.json")
+            return Data(base.utf8)
+        })
+        XCTAssertEqual(doc.cameraPaths.map(\.duration), [5, 11])
+    }
+
     // MARK: - 샘플링 팔
 
     /// 정상 구간은 보간 팔이고 구간 끝은 **다음 timestamp** 다.

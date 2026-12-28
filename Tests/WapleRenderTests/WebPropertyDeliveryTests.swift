@@ -173,11 +173,11 @@ final class WebPropertyDeliveryTests: XCTestCase {
         defer { renderer.teardown() }
 
         let got = try waitForJSON(renderer.webViewForTesting, script: "JSON.stringify(window.__random)") { obj in
-            obj["filePath"] as? String == expectedPath
+            renderer.resolvedBridgePath(obj["filePath"]) == expectedPath
         }
         XCTAssertEqual(got["name"] as? String, "images")
-        XCTAssertEqual(got["filePath"] as? String, expectedPath)
-        XCTAssertTrue(WallpaperPathSecurity.contains(URL(fileURLWithPath: got["filePath"] as? String ?? ""),
+        XCTAssertEqual(renderer.resolvedBridgePath(got["filePath"]), expectedPath)
+        XCTAssertTrue(WallpaperPathSecurity.contains(URL(fileURLWithPath: try XCTUnwrap(renderer.resolvedBridgePath(got["filePath"]))),
                                                      in: dir.resolvingSymlinksInPath()))
     }
 
@@ -209,10 +209,10 @@ final class WebPropertyDeliveryTests: XCTestCase {
         defer { renderer.teardown() }
 
         let got = try waitForJSON(renderer.webViewForTesting, script: "JSON.stringify(window.__random)") { obj in
-            obj["filePath"] as? String == expectedPath
+            renderer.resolvedBridgePath(obj["filePath"]) == expectedPath
         }
         XCTAssertEqual(got["name"] as? String, "single")
-        XCTAssertEqual(got["filePath"] as? String, expectedPath)
+        XCTAssertEqual(renderer.resolvedBridgePath(got["filePath"]), expectedPath)
     }
 
     func testRandomFileRequestAllowsUserSelectedExternalDirectoryOverride() throws {
@@ -248,9 +248,9 @@ final class WebPropertyDeliveryTests: XCTestCase {
         defer { renderer.teardown() }
 
         let got = try waitForJSON(renderer.webViewForTesting, script: "JSON.stringify(window.__random)") { obj in
-            obj["filePath"] as? String == expectedPath
+            renderer.resolvedBridgePath(obj["filePath"]) == expectedPath
         }
-        XCTAssertEqual(got["filePath"] as? String, expectedPath)
+        XCTAssertEqual(renderer.resolvedBridgePath(got["filePath"]), expectedPath)
         XCTAssertFalse(WallpaperPathSecurity.contains(URL(fileURLWithPath: expectedPath),
                                                       in: dir.resolvingSymlinksInPath()))
     }
@@ -283,10 +283,10 @@ final class WebPropertyDeliveryTests: XCTestCase {
         defer { renderer.teardown() }
 
         let got = try waitForJSON(renderer.webViewForTesting, script: "JSON.stringify(window.__directory)") { obj in
-            (obj["files"] as? [String])?.contains(expectedPath) == true
+            (obj["files"] as? [String])?.compactMap { renderer.resolvedBridgePath($0) }.contains(expectedPath) == true
         }
         XCTAssertEqual(got["name"] as? String, "images")
-        XCTAssertTrue((got["files"] as? [String])?.contains(expectedPath) == true)
+        XCTAssertTrue((got["files"] as? [String])?.compactMap { renderer.resolvedBridgePath($0) }.contains(expectedPath) == true)
     }
 
     @MainActor func testAudioCaptureStartsOnlyAfterAudioListenerRegistration() throws {
@@ -334,7 +334,75 @@ final class WebPropertyDeliveryTests: XCTestCase {
         XCTAssertEqual(provider.stopCount, 1)
     }
 
-    func testServiceWorkerRegisterIsHarmlessNoopOnAssetScheme() throws {
+    func testDocumentWorkerInstallsClaimsRepliesInterceptsLocalFetchAndUnregisters() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try """
+        <!doctype html><script>
+        window.workerResult = {};
+        (async function(){
+          const sw = navigator.serviceWorker;
+          let reply;
+          const message = new Promise(function(resolve){ reply=resolve; });
+          sw.addEventListener('message', function(ev){reply(ev.data);});
+          const reg=await sw.register('worker.js');
+          workerResult.active=reg.active.state;
+          workerResult.same=(reg === (await sw.ready) && reg === (await sw.getRegistration()));
+          workerResult.count=(await sw.getRegistrations()).length;
+          sw.controller.postMessage('sample');
+          workerResult.reply=await message;
+          workerResult.patched=await (await fetch('data.txt')).text();
+          workerResult.cached=await (await fetch('remembered.txt')).text();
+          workerResult.removed=await reg.unregister();
+          workerResult.normal=await (await fetch('data.txt')).text();
+          workerResult.left=(await sw.getRegistrations()).length;
+          try { await sw.register('missing-worker.js'); } catch (e) { workerResult.missing=true; }
+          workerResult.done=true;
+        })().catch(function(e) {workerResult.error=e.name+': '+e.message;});
+        </script>
+        """.write(to: dir.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        try """
+        let installed=false;
+        self.addEventListener('install', function(event){
+          event.waitUntil(caches.open('static').then(function(cache){return cache.addAll(['data.txt']);})
+            .then(function(){installed=true;return self.skipWaiting();}));
+        });
+        self.addEventListener('activate', function(event){event.waitUntil(self.clients.claim());});
+        self.addEventListener('message', function(event){
+          event.source.postMessage((installed?'active:':'not-installed:') + event.data);
+        });
+        self.addEventListener('fetch', function(event){
+          if(event.request.url.endsWith('/data.txt')){
+            event.respondWith(new Response('local worker'));
+          } else if(event.request.url.endsWith('/remembered.txt')){
+            event.respondWith(caches.match('data.txt'));
+          }
+        });
+        """.write(to: dir.appendingPathComponent("worker.js"), atomically: true, encoding: .utf8)
+        try Data("original".utf8).write(to: dir.appendingPathComponent("data.txt"))
+        try Data(#"{"type":"web","file":"index.html","title":"worker"}"#.utf8)
+            .write(to: dir.appendingPathComponent("project.json"))
+        let renderer = WebRenderer(mode: .web)
+        defer { renderer.teardown() }
+        try renderer.mount(in: NSView(frame: NSRect(x: 0, y: 0, width: 64, height: 36)),
+                           project: ProjectJSONParser.parse(folderURL: dir))
+        let got = try waitForJSON(renderer.webViewForTesting, script: "JSON.stringify(window.workerResult)") {
+            $0["done"] as? Bool == true || $0["error"] != nil
+        }
+        XCTAssertNil(got["error"], "\(got)")
+        XCTAssertEqual(got["active"] as? String, "activated")
+        XCTAssertEqual(got["same"] as? Bool, true)
+        XCTAssertEqual(got["count"] as? Int, 1)
+        XCTAssertEqual(got["reply"] as? String, "active:sample")
+        XCTAssertEqual(got["patched"] as? String, "local worker")
+        XCTAssertEqual(got["cached"] as? String, "original")
+        XCTAssertEqual(got["removed"] as? Bool, true)
+        XCTAssertEqual(got["normal"] as? String, "original")
+        XCTAssertEqual(got["left"] as? Int, 0)
+        XCTAssertEqual(got["missing"] as? Bool, true)
+    }
+
+    func testServiceWorkerRegistersAnEmptyFetchHandlerOnAssetScheme() throws {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("waple_web_sw_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -567,16 +635,11 @@ final class WebPropertyDeliveryTests: XCTestCase {
         var last: [String: Any] = [:]
         while Date() < deadline {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
-            let sem = DispatchSemaphore(value: 0)
-            web.evaluateJavaScript(script) { value, _ in
-                if let string = value as? String,
-                   let data = string.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    last = obj
-                }
-                sem.signal()
+            if let string = pumpEvalJS(web, script, timeout: 1) as? String,
+               let data = string.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                last = obj
             }
-            _ = sem.wait(timeout: .now() + 1)
             if predicate(last) { return last }
         }
         return last

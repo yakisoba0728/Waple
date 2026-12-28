@@ -91,6 +91,71 @@ final class LDRBloomRendererTests: XCTestCase {
         return maximum
     }
 
+    func testSceneScriptChangesBloomPixelsAndRoundTripsCameraAndLightingProperties() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal") }
+        let base = scene2D(bloom: false, hdr: false)
+        let script = #"""
+        "visible":{"value":true,"script":"export function update(v){thisScene.bloom=true;thisScene.bloomstrength=8;thisScene.bloomthreshold=0;return true;}"},
+        """#
+        let baseline = try capture(scene: base, tag: "script_bloom_off")
+        let enabled = try capture(scene: base.replacingOccurrences(of: #""id":1,"#, with: script + #""id":1,"#),
+                                  tag: "script_bloom_on")
+        XCTAssertTrue(enabled.wantsLDRBloom)
+        XCTAssertGreaterThan(halo(enabled.image, exclusionRadius: 6), halo(baseline.image, exclusionRadius: 6) + 0.01)
+
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = #"""
+        {"camera":{"eye":"0 0 10","center":"0 0 0","up":"0 1 0"},
+         "general":{"fov":50,"nearz":1,"farz":100,"ambientcolor":"0.5 0.4 0.3","skylightcolor":"0.8 0.4 0.1",
+         "bloom":false,"hdr":true},"objects":[{"id":1,"text":"X"}]}
+        """#
+        try Data(source.utf8).write(to: dir.appendingPathComponent("scene.json"))
+        let renderer = SceneRenderer()
+        defer { renderer.teardown() }
+        let project = WallpaperProject(id: UUID().uuidString, type: .scene, fileName: "scene.json", previewName: nil,
+                                       title: "Script", tags: [], contentRating: nil, workshopId: nil,
+                                       dependency: nil, folderURL: dir)
+        try renderer.mountOffscreen(project: project)
+        let js = try XCTUnwrap(renderer.sceneScript?.context)
+        XCTAssertEqual(js.evaluateScript("thisScene.fov")?.toDouble(), 50)
+        XCTAssertEqual(js.evaluateScript("thisScene.ambientcolor.x")?.toDouble(), 0.5)
+        js.evaluateScript("""
+        thisScene.fov=68;thisScene.nearz=0.2;thisScene.farz=800;
+        thisScene.bloom=true;thisScene.bloomthreshold=0.2;thisScene.bloomstrength=3;
+        thisScene.camerafade=false;thisScene.camerashake=true;thisScene.camerashakespeed=2;
+        thisScene.camerashakeamplitude=0.25;thisScene.camerashakeroughness=0.5;
+        thisScene.cameraparallax=true;thisScene.cameraparallaxamount=0.6;thisScene.cameraparallaxdelay=0.3;
+        thisScene.cameraparallaxmouseinfluence=0.7;
+        thisScene.ambientcolor=new Vec3(1,0,0); thisScene.skylightcolor=new Vec3(0,1,0);
+        """)
+        XCTAssertNil(js.exception)
+        renderer.consumeSceneRuntimeCommands()
+        XCTAssertEqual(renderer.camera3D?.fov, 68)
+        XCTAssertEqual(renderer.camera3D?.nearZ, 0.2)
+        XCTAssertEqual(renderer.camera3D?.farZ, 800)
+        XCTAssertEqual(renderer.scene3DAmbient, SIMD3(1,0,0))
+        XCTAssertEqual(renderer.scene3DSkylight, SIMD3(0,1,0))
+        XCTAssertEqual(renderer.runtimeSceneDocument?.cameraFade, false)
+        XCTAssertTrue(renderer.cameraShakeEnabled)
+        XCTAssertEqual(renderer.cameraShakeSpeed, 2)
+        XCTAssertEqual(renderer.cameraShakeAmplitude, 0.25)
+        XCTAssertEqual(renderer.cameraShakeRoughness, 0.5)
+        XCTAssertTrue(renderer.parallaxEnabled)
+        XCTAssertEqual(renderer.parallaxAmount, 0.6)
+        XCTAssertEqual(renderer.parallaxDelay, 0.3)
+        XCTAssertEqual(renderer.parallaxMouseInfluence, 0.7)
+        XCTAssertTrue(renderer.sceneWantsHDRBloom)
+        XCTAssertNotNil(renderer.hdrBloomPass)
+        XCTAssertEqual(renderer.hdrBloomParameters.threshold, 0.2)
+        XCTAssertEqual(renderer.hdrBloomPyramidStrength, 3)
+        js.evaluateScript("thisScene.bloom=false;thisScene.farz=-10;thisScene.nearz=900;")
+        renderer.consumeSceneRuntimeCommands()
+        XCTAssertFalse(renderer.sceneWantsHDRBloom)
+        XCTAssertEqual(renderer.camera3D?.nearZ, 0.2)
+        XCTAssertEqual(renderer.camera3D?.farZ, 800)
+    }
+
     func testHeadless2DBloomUsesExactGateAndPreservesBloomFalseAndHDRPaths() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal") }
         let enabled = try capture(scene: scene2D(bloom: true, hdr: false), tag: "2d_on")

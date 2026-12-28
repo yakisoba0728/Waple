@@ -44,8 +44,9 @@ public enum UserPropertyStore {
         rawOverrides(id: id, presetOverrides: presetOverrides, presetResourceRoot: nil)
     }
 
-    public static func rawOverrides(id: String, presetOverrides: [String: PropertyValue], presetResourceRoot: URL?) -> [String: Any] {
-        var raw = rawDictionary(from: resolvingPresetResources(presetOverrides, root: presetResourceRoot))
+    public static func rawOverrides(id: String, presetOverrides: [String: PropertyValue], presetResourceRoot: URL?,
+                                    presetResourceRoots: [String: URL] = [:]) -> [String: Any] {
+        var raw = rawDictionary(from: resolvingPresetResources(presetOverrides, root: presetResourceRoot, roots: presetResourceRoots))
         raw.merge(rawOverrides(id: id)) { _, user in user }
         return raw
     }
@@ -57,10 +58,11 @@ public enum UserPropertyStore {
     /// resolveUserBindings 가 미변경 키를 저작 시점 baked value 그대로 남겼다(effectiveProperties/
     /// variantProperties·engine.userProperties 채널과 유효값 정의가 어긋나는 결함의 근본원인).
     public static func rawOverrides(id: String, projectDefaults: [WallpaperProperty],
-                                    presetOverrides: [String: PropertyValue], presetResourceRoot: URL?) -> [String: Any] {
+                                    presetOverrides: [String: PropertyValue], presetResourceRoot: URL?,
+                                    presetResourceRoots: [String: URL] = [:]) -> [String: Any] {
         var raw = rawDictionary(from: Dictionary(
             projectDefaults.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first }))
-        raw.merge(rawDictionary(from: resolvingPresetResources(presetOverrides, root: presetResourceRoot))) { _, v in v }
+        raw.merge(rawDictionary(from: resolvingPresetResources(presetOverrides, root: presetResourceRoot, roots: presetResourceRoots))) { _, v in v }
         raw.merge(rawOverrides(id: id)) { _, user in user }
         return raw
     }
@@ -82,8 +84,9 @@ public enum UserPropertyStore {
         overrides(id: id, presetOverrides: presetOverrides, presetResourceRoot: nil)
     }
 
-    public static func overrides(id: String, presetOverrides: [String: PropertyValue], presetResourceRoot: URL?) -> [String: PropertyValue] {
-        var out = resolvingPresetResources(presetOverrides, root: presetResourceRoot).filter { _, value in value != .none }
+    public static func overrides(id: String, presetOverrides: [String: PropertyValue], presetResourceRoot: URL?,
+                                    presetResourceRoots: [String: URL] = [:]) -> [String: PropertyValue] {
+        var out = resolvingPresetResources(presetOverrides, root: presetResourceRoot, roots: presetResourceRoots).filter { _, value in value != .none }
         out.merge(overrides(id: id)) { _, user in user }
         return out
     }
@@ -97,6 +100,12 @@ public enum UserPropertyStore {
         case .none: raw.removeValue(forKey: propKey)
         }
         UserDefaults.standard.set(raw, forKey: key(id))
+    }
+
+    /// Uninstall revokes playback permissions independently of editing or resetting the properties.
+    public static func resetPermissions(id: String) {
+        UserDefaults.standard.removeObject(forKey: "waple.web-media.\(id)")
+        UserDefaults.standard.removeObject(forKey: "waple.scene-scripts.\(id)")
     }
 
     public static func reset(id: String) {
@@ -122,7 +131,8 @@ public enum UserPropertyStore {
     }
 
     /// 패키지가 선언한 리소스는 프리셋 루트에 속한 상대경로만 허용한다.
-    private static func resolvingPresetResources(_ overrides: [String: PropertyValue], root: URL?) -> [String: PropertyValue] {
+    private static func resolvingPresetResources(_ overrides: [String: PropertyValue], root: URL?,
+                                                  roots: [String: URL]) -> [String: PropertyValue] {
         var out = overrides
         for (key, value) in overrides {
             guard case .string(let rawPath) = value else { continue }
@@ -132,7 +142,7 @@ public enum UserPropertyStore {
                 out[key] = PropertyValue.none   // 신뢰 경계 밖 절대경로 — 허용목록에 편입되지 않도록 폐기
                 continue
             }
-            guard let root,
+            guard let root = roots[key] ?? root,
                   let url = WallpaperPathSecurity.containedFileURL(path, root: root),
                   FileManager.default.fileExists(atPath: url.path) else { continue }
             out[key] = .string(url.path)

@@ -1,3 +1,4 @@
+import Metal
 import XCTest
 @testable import WapleCore
 @testable import WapleRender
@@ -19,6 +20,34 @@ final class SceneRendererCustomShaderTests: XCTestCase {
                  "angles":"0 0 0","alpha":1.0,"color":"1 1 1","brightness":1.0,"visible":true}]}
     """
     private let model = #"{"width":1920,"height":1080,"material":"materials/m.json"}"#
+
+    func testBundledFlagShaderBindsBothAuxTexturesAndAnimatesWithoutPackageShaders() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal") }
+        let material = #"""
+        {"passes":[{"shader":"flag","combos":{"TINT":1},"textures":["albedo","normal","cloth"],
+         "constantshadervalues":{"Speed":0.4,"Strength":0.3,"color1":"0 1 0","color2":"0 1 0","color3":"0 1 0"}}]}
+        """#
+        let files: [(String, Data)] = [
+            ("scene.json", Data(scene.utf8)), ("models/x.json", Data(model.utf8)),
+            ("materials/m.json", Data(material.utf8)),
+            ("materials/albedo.tex", solidTex(0, 0, 255)),
+            ("materials/normal.tex", solidTex(128, 128, 255)),
+            ("materials/cloth.tex", solidTex(255, 255, 255))
+        ]
+        let project = try project(files: files, id: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: project.folderURL) }
+        let renderer = SceneRenderer()
+        defer { renderer.teardown() }
+        try renderer.mountOffscreen(project: project)
+        let custom = try XCTUnwrap(renderer.layers.first?.customShader)
+        XCTAssertEqual(Set(custom.aux.map(\.slot)), [1, 2])
+        XCTAssertTrue(renderer.shouldAnimate)
+        let url = try XCTUnwrap(renderer.captureFrames(width: 64, height: 36, times: [0], toDir: project.folderURL).first)
+        let image = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)))
+        let color = try XCTUnwrap(image.colorAt(x: 32, y: 18))
+        XCTAssertGreaterThan(color.greenComponent, 0.65)
+        XCTAssertLessThan(color.blueComponent, 0.3)
+    }
 
     func testCustomShaderLayerBuildsPipeline() throws {
         let material = #"{"passes":[{"shader":"genericimage2","textures":["pic"]}]}"#

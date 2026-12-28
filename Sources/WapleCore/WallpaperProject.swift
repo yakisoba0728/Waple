@@ -28,6 +28,12 @@ public struct WallpaperProject: Equatable, Sendable {
     public private(set) var folderURL: URL
     public private(set) var presetOverrides: [String: PropertyValue]
     public private(set) var presetFolderURL: URL?
+    /// Each inherited resource is relative to the preset that supplied its winning value.
+    public private(set) var presetResourceRoots: [String: URL] = [:]
+
+    public func presetResourceRoot(for key: String?) -> URL? {
+        key.flatMap { presetResourceRoots[$0] } ?? presetFolderURL
+    }
     /// project.json `general.supportsaudioprocessing`(bool). WE 의 `CProject::SupportsAudioProcessing`
     /// (0x14010d100–0x14010d161) 과 같은 뜻이다 — **벽지가 오디오 반응을 지원한다고 선언**했는가.
     ///
@@ -205,6 +211,7 @@ public struct WallpaperProject: Equatable, Sendable {
         folderURL: URL? = nil,
         presetOverrides: [String: PropertyValue]? = nil,
         presetFolderURL: URL?? = nil,
+        presetResourceRoots: [String: URL]? = nil,
         supportsAudioProcessing: Bool? = nil,
         playbackProperties: [String: String]? = nil,
         userStateID: String? = nil
@@ -222,6 +229,7 @@ public struct WallpaperProject: Equatable, Sendable {
         if let folderURL { copy.folderURL = folderURL }
         if let presetOverrides { copy.presetOverrides = presetOverrides }
         if let presetFolderURL { copy.presetFolderURL = presetFolderURL }
+        if let presetResourceRoots { copy.presetResourceRoots = presetResourceRoots }
         if let supportsAudioProcessing { copy.supportsAudioProcessing = supportsAudioProcessing }
         if let playbackProperties { copy.playbackProperties = playbackProperties }
         if let userStateID { copy.installedUserStateID = userStateID }

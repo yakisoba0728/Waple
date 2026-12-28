@@ -344,7 +344,7 @@ final class EffectShadersNoInterpolationTests: XCTestCase {
 
     // MARK: 경로 ③ 파티클(감사 V07)
 
-    /// 2×1 [빨강|파랑] 알베도의 파티클 스프라이트(사이즈 8 = 4배 확대)를 8×1 프로젝션에 렌더 → 8픽셀.
+    /// 2×1 [빨강|파랑] 알베도. 초기 크기 0.5 × sizerandom 16 = 폭 8이라 8×1 화면을 채운다.
     /// pf_main 샘플러 필터 직결 — 경로 ①(무효과 베이스)와 동일 기하:
     ///   nearest = [R,R,R,R, B,B,B,B] / linear = 경계 인접 픽셀 블렌드(pixel3 = 0.625R+0.375B 등)
     /// distance 0·무속도·무페이드 단일 지점 스폰(알파 1 중첩 = 멱등)으로 결정성 확보.
@@ -355,7 +355,7 @@ final class EffectShadersNoInterpolationTests: XCTestCase {
         """
         let particle = """
         {"emitter":[{"name":"sphererandom","origin":"0 0 0","directions":"1 0 0","distancemin":0,"distancemax":0,"rate":10}],
-         "initializer":[{"name":"lifetimerandom","min":10,"max":10},{"name":"sizerandom","min":8,"max":8},
+         "initializer":[{"name":"lifetimerandom","min":10,"max":10},{"name":"sizerandom","min":16,"max":16},
            {"name":"velocityrandom","min":"0 0 0","max":"0 0 0"},
            {"name":"colorrandom","min":"255 255 255","max":"255 255 255"}],
          "operator":[{"name":"movement","gravity":"0 0 0"}],
@@ -377,6 +377,8 @@ final class EffectShadersNoInterpolationTests: XCTestCase {
         try r.mount(in: NSView(frame: NSRect(x: 0, y: 0, width: 8, height: 1)), project: project)
         defer { r.teardown() }
         XCTAssertEqual(r.particleSystems.count, 1, "파티클 시스템이 빌드돼야 한다")
+        var sim = try XCTUnwrap(r.particleSystems.first).freshSimulator()
+        XCTAssertEqual(try XCTUnwrap(sim.step(0.5).first).size, 8)
         let out = URL(fileURLWithPath: "/tmp/waple_nointerp_pt_\(tag)")
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         let url = try XCTUnwrap(r.captureFrames(width: 8, height: 1, times: [0.5], toDir: out).first)

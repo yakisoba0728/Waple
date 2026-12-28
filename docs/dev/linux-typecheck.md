@@ -4,8 +4,8 @@
 `swiftc -typecheck`** 한다. macOS CI 왕복(약 10분) 없이 스코프·타입 오류를 커밋 전에 잡는다.
 
 ```bash
-scripts/dev/linux-render-typecheck.sh          # 소스 55파일(WapleRender)
-scripts/dev/linux-render-typecheck.sh --tests  # + Tests/WapleRenderTests 152
+scripts/dev/linux-render-typecheck.sh          # WapleRender의 COVERED 목록
+scripts/dev/linux-render-typecheck.sh --tests  # + Tests/WapleRenderTests 중 명시적 제외 외 전부
 scripts/dev/linux-render-typecheck.sh --compat # + WapleCompatCore 5 · WapleCompat 1 · 테스트 4
 scripts/dev/linux-render-typecheck.sh --lib    # + WapleLibrary 7 · WaplePolicy 1 · 테스트 8
 scripts/dev/linux-render-typecheck.sh --app    # + Sources/Waple 46/48 · WapleAppTests 34/36
@@ -27,8 +27,8 @@ scripts/dev/linux-render-typecheck.sh --list   # 커버/제외 목록만
 (에이전트 8개가 도는 중에 8분 27초까지 갔다). CI 관측 스텝은 **플래그 없이** 도므로
 이 확장이 CI 예산을 건드리지 않는다.
 
-빠진 넷(`AppDelegate.swift`·`main.swift`·`AppUIV06RegressionTests.swift`·`WorkshopPagingTests.swift`)은
-전부 **심으로 메울 수 없는 컴파일러/툴체인 제약**이다 — 아래 `--app` 절에 진단 원문과 함께 적었다.
+현재 앱 제외 목록은 아래 `--app` 절과 스크립트의 `--list` 출력에서 확인한다.
+앱을 실제로 조립하는 재생·정적 캡처 테스트는 AppKit과 Objective-C 런타임이 있는 macOS에서 실행한다.
 
 작업 디렉터리는 `WAPLE_LINUX_TYPECHECK_DIR`(기본 `$TMPDIR/waple-linux-render-typecheck`).
 
@@ -125,7 +125,16 @@ Foundation 이 CoreFoundation 을 재수출하기 때문이다. 스크립트가 
 
 ## 커버 범위
 
-`Sources/WapleRender/**` 의 `.swift` **55개 전부**가 타입체크된다. 제외는 **0건**이다.
+렌더러 소스는 `COVERED`에 상대 경로를 등록한다. 2026-12-28에 누락된 기존 파일 23개와
+`MediaPreparation.swift`, `StillImageRenderer.swift`를 등록했다. 정적 이미지 디코딩과 표시를 위해
+ImageIO 썸네일 함수와 CALayer의 `contentsGravity` 대역도 추가했다.
+파티클 리본, 동적 모델, 텍스트 거리장 구현은 각각 `ParticleRibbon.swift`,
+`SceneRuntimeGeometry.swift`, `TextDistanceField.swift`로 등록했다.
+멀티샘플 경로인 `Scene3DCoverage.swift`와 문서 단위 웹 워커인 `WallpaperWorkerJS.swift`도 등록했다.
+Metal 대역의 `MTLDevice.supportsTextureSampleCount(_:)`는 멀티샘플 지원 여부를 확인하는 호출을 검사한다.
+`--tests`는 `AuditImageRendererTests`, `AuditMediaPreparationTests`, `AuditOffscreenCaptureTests`,
+`AuditSceneLifecycleTests`, `AuditWebResourceTests` 등 새 Swift 파일을 자동 수집한다.
+`--list`는 등록 상태만 보여준다. 실제 통과 여부는 Linux에서 타입체크를 실행해 확인한다.
 
 > **[2026-08-21] 49 → 51 → 55.**
 > · 49→51: `VideoRenderer.swift`·`FFmpegConverter.swift`. KVO 심
@@ -169,7 +178,7 @@ Foundation 이 CoreFoundation 을 재수출하기 때문이다. 스크립트가 
 scripts/dev/linux-render-typecheck.sh --tests
 ```
 
-소스 55파일 타입체크가 **통과한 뒤에만** 다음 단계로 간다(소스가 깨져 있으면 테스트 오류는
+렌더러 소스 타입체크가 **통과한 뒤에만** 다음 단계로 간다(소스가 깨져 있으면 테스트 오류는
 전부 그 파생이라 노이즈다). 그 다음:
 
 1. `WapleCore` · `WapleSnapshot` · `WapleRender` 를 `-enable-testing` 으로 **모듈 emit**.
@@ -339,7 +348,7 @@ frontend argv 로 확인). 이름만 보면 본문을 건너뛸 것 같은데 **
 emit 하나로 소스를 덮는다). 그 플래그의 **정확한 적용 범위는 미확정**이므로, `--app` 에서는
 소스 오류가 모듈이 기록되기 전에 파일 단위로 드러나도록 ①을 남겼다(7초).
 
-#### 커버 밖 넷 — 전부 심으로 못 메운다
+#### macOS에서 검증하는 앱 파일
 
 목록은 스크립트의 `APP_EXCLUDED`/`APP_TEST_EXCLUDED` 이고 `--list` 로 읽는다. 렌더 축과 달리
 **제외 목록 방식**이다 — 새 파일은 자동으로 커버되고, 여기 적힌 것만 빠진다. 대신 목록의
@@ -347,8 +356,10 @@ emit 하나로 소스를 덮는다). 그 플래그의 **정확한 적용 범위�
 
 | 파일 | 사유(실측 진단) |
 |---|---|
-| `Sources/Waple/AppDelegate.swift`(1,386줄) | `@objc`/`#selector` 24곳 |
-| `Sources/Waple/main.swift`(47줄) | `#selector(NSText.cut(_:))` 4곳 + `AppDelegate` 참조 |
+| `Sources/Waple/AppDelegate.swift` | `@objc`와 `#selector`가 필요하다 |
+| `Sources/Waple/main.swift` | `#selector(NSText.cut(_:))` 4곳 + `AppDelegate` 참조 |
+| `Tests/WapleAppTests/DesktopStillTests.swift` | 실제 AppDelegate의 정적 캡처 경로를 사용한다. macOS에서 실행한다. |
+| `Tests/WapleAppTests/DesktopPlaybackTests.swift` | 실제 AppDelegate의 전체 재생 경로와 AppKit 화면을 사용한다. macOS에서 실행한다. |
 | `Tests/WapleAppTests/AppUIV06RegressionTests.swift` | `AppDelegate.swift:11` 의 `ScreenCountBaseline` 을 쓴다 — 위가 빠지니 따라 나간다 |
 | `Tests/WapleAppTests/WorkshopPagingTests.swift` | `@MainActor` 테스트 클래스가 `override func tearDown()` 에서 격리 상태를 만진다 |
 
@@ -437,7 +448,7 @@ SwiftUI 는 `some View` + 결과 빌더 + 수식어 사슬로 **타입이 계속
 
 #### 아직 못 하는 것
 
-- 위 표의 **네 파일**(`AppDelegate.swift`·`main.swift` + 테스트 2). 심이 아니라 컴파일러/툴체인 제약이다.
+- 위 표의 앱 진입점과 해당 테스트는 macOS에서 검증한다. Objective-C 연동과 XCTest 액터 격리 규칙에 의존한다.
 - `Sources/WapleSaver/**` 는 `.swift` 가 **0개**다(`WapleSaverView.m` 하나뿐이고 `Package.swift` 에
   타깃도 없다). `swiftc` 로 볼 것이 없다 — 이 도구의 사정권 밖이다.
 - `Tests/WapleCoreTests/**` 는 여기 대상이 아니다 — `scripts/dev/linux-core-tests.sh` 가
@@ -453,7 +464,7 @@ SwiftUI 는 `some View` + 결과 빌더 + 수식어 사슬로 **타입이 계속
 `Sources/WapleRender/**` 는 **없다.** `EXCLUDED` 배열은 빈 채로 남겨 둔다 — 새 프레임워크를
 쓰는 파일이 생기면 심을 쓰기 전까지 거기 넣고 이 절에 사유를 적는다.
 
-`--app` 의 제외는 `APP_EXCLUDED`/`APP_TEST_EXCLUDED` 에 있고 넷이다(위 `--app` 절의 표).
+`--app` 의 제외는 `APP_EXCLUDED`/`APP_TEST_EXCLUDED` 에 있고 여섯이다(위 `--app` 절의 표).
 **두 목록의 성격이 다르다**: 렌더는 *커버* 목록(빠지면 실패), 앱은 *제외* 목록(새 파일은
 자동 커버). 앱 쪽은 파일이 훨씬 자주 늘어서 커버 목록으로 두면 매번 목록 수정이 강제된다 —
 새 파일이 조용히 새는 위험은 제외 목록 쪽이 오히려 낮다.

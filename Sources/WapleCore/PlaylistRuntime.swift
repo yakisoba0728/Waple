@@ -255,14 +255,31 @@ public struct PlaylistRuntime {
     /// `playintro` 상호 의존이 조용히 어긋난다.
     public mutating func apply(settings newSettings: PlaylistSettings, items newItems: [PlaylistItem]) {
         settings = newSettings.normalized()
+        for key in screens.keys {
+            reconcileIntro(on: key, settings: settings, items: newItems)
+        }
         items = newItems
         screenSettings.removeAll()
         screenItems.removeAll()
     }
 
     public mutating func apply(settings: PlaylistSettings, items: [PlaylistItem], screenKey: String) {
-        screenSettings[screenKey] = settings.normalized()
+        let normalized = settings.normalized()
+        reconcileIntro(on: screenKey, settings: normalized, items: items)
+        screenSettings[screenKey] = normalized
         screenItems[screenKey] = items
+    }
+
+    /// begin()이 인트로를 걸면 정렬 커서는 0이다. 옵션만 끄고 래치를 남기면
+    /// 타이머와 영상 종료가 모두 전진을 거절한다. 다음 위치만 복원하고 경과시간은 남긴다.
+    private mutating func reconcileIntro(on key: String, settings: PlaylistSettings, items: [PlaylistItem]) {
+        guard var screen = screens[key], screen.introShowing else { return }
+        let previous = self.items(for: key).first
+        guard !settings.playIntro || previous?.file != items.first?.file
+                || previous?.preset != items.first?.preset else { return }
+        let index = previous.flatMap { item in items.firstIndex { $0.file == item.file && $0.preset == item.preset } }
+        screen.restoreSelection(index: index)
+        screens[key] = screen
     }
 
     public func settings(for screenKey: String) -> PlaylistSettings { screenSettings[screenKey] ?? settings }

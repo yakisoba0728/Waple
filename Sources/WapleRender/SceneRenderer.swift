@@ -105,6 +105,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         var scripts: [(slot: Int, engine: TextScriptEngine)]  // constant scripts
         var engineParams: [ShaderEngineParam] = []
         var materialParams: [MaterialParam] = []
+        var usesAudio = false
     }
     struct GPULayer { let texture: MTLTexture; let vertexBuffer: MTLBuffer; var vertexCount: Int = 6; var projectiveDepth = SIMD4<Float>(0, 0, 1, 0); let tint: SIMD4<Float>; let parallaxDepth: SIMD2<Float>; let effects: [EffectGPU]; let texWidth: Int; let texHeight: Int; let order: Int; var uid: Int /* doc.layers 인덱스 기반 고유 키(scriptVisible 용 — order 는 중복 가능) */; let blendAdditive: Bool /* material passes[0].blending == "additive" */; var isFrameBuffer: Bool = false; var copyBackground: Bool = true /* B2-effects④: WE 컴포지션 레이어의 "배경 복사"(shim 기본 true, L1-project-scene-model.md:230) — false 면 runFrameBufferLayer 가 이펙트 체인 *입력*(chain src)만 acc(기존 누적 화면) 블릿 대신 투명에서 시작(Waple 은 compose 레이어별 자식 RT 가 없어 "자식 RT 대신 무(無)" 로 근사 — 필터형 체인엔 타당, 생성형 체인의 콘텐츠 손실까지 보장하진 않음, BACKLOG.md 참고). `_rt_FullFrameBuffer` aux 슬롯(godrays/shine COPYBG)은 이와 별개로 항상 실제 acc 스냅샷을 받는다(runFrameBufferLayer 의 fullFrame 분리) */; var def: SceneLayer? = nil /* 프로퍼티 애니메이션 있는 레이어만(per-frame 재평가용) */; var puppet: PuppetModel? = nil; var propScripts: [(key: String, engine: TextScriptEngine)] = []; var animLayerScripts: [(layerIndex: Int, key: String, engine: TextScriptEngine)] = [] /* animationlayers blend/visible/rate 바인딩 스크립트 — encodeLayer 가 per-frame 재평가해 캐스케이드에 반영. 훅 등록(buildAnimationEventTargets)도 이 인스턴스 재사용(중복 IIFE 방지) */; var materialScripts: [(key: String, engine: TextScriptEngine)] = [] /* material.constantshadervalue.scripted (roughness/metallic/speculartint) per-frame evaluation */; var initialVisible: Bool = true; var hiddenByAncestor: Bool = false /* SceneLayer.hiddenByAncestor — 영구 비가시 조상 상속. 스크립트 평가 **뒤** 드로우만 스킵(사이드이펙트 보존) */; var colorBlendMode: Int = 0 /* common_blending enum(0=normal) — !=0 이면 acc 스냅샷 블렌드 합성 */; var frames: [TexImage.TexFrame] = [] /* SPRITESHEET 콤보 레이어의 TEXS 프레임 — 비면 정지(무회귀). encodeLayer 가 씬 시간으로 프레임 UV 서브렉트 전진 */; var isLit: Bool = false /* 포워드 라이팅 대상(LIGHTING:1 + 씬 라이트). true 면 encodeLayer 가 litPipeline 사용 */; let pbrMaterial: PBRMaterialUniforms; var litRect: (SIMD4<Float>, SIMD4<Float>) = (.zero, .zero) /* [0]=(ox,oy,hw,hh) [1]=(cosA,sinA,z,0) — uv→월드 재구성용. 애니 레이어는 encodeLayer 가 per-frame 재계산 */; var video: SceneVideoLayer? = nil /* 비디오-텍스처 레이어면 프레임 공급자(그 외 nil) — buildDisplayTextures 가 프레임별 비디오 텍스처를 이 레이어에 공급 */; var attach: PuppetAttach? = nil /* attachment(이름 본-슬롯 부착) — 부모 퍼펫 부착점 프레임을 per-frame 씬 델타로 합성 */; var mediaArtwork: MediaArtworkKind = .none /* F722: 시스템 미디어 아트워크 요청 레이어 — buildDisplayTextures 가 base 교체(미수신 시 정적 placeholder 유지, 무회귀) */; var noInterp: Bool = false /* 감사 V07: 베이스 텍스처 NoInterpolation(TexImage flags bit0) — 무효과 레이어는 encodeLayer 가 nearest 변형 파이프라인으로 드로우 */; let scratchQuad = DynamicVertexBuffer() /* 애니 쿼드 per-frame 정점 재사용(스프라이트 UV 도 공용) */; let scratchSkin = DynamicVertexBuffer() /* 퍼펫 스킨 per-frame 정점 재사용 */; var customShader: CustomLayerShader? = nil /* H1: 커스텀 머티리얼 셰이더 — nil = QuadShaders 경로 */; var refract: LayerRefract = LayerRefract() /* H4: REFRACT 굴절 */ }
     var hasAnimations = false
@@ -123,11 +124,12 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         /// 최초 생성뿐 아니라 2D/3D 캡처·seek 재생성도 `freshSimulator()` 한 경로로 전달한다.
         var instanceOverrideAnimations: [String: PropertyAnimation] = [:]
         func freshSimulator() -> ParticleSimulator {
-            ParticleSimulator(def: def, seed: seed,
+            ParticleSimulator(scene: def, seed: seed,
                               instanceOverrideAnimations: instanceOverrideAnimations)
         }
         var texture: MTLTexture
         var nextTexture: MTLTexture? = nil
+        var customShader: CustomLayerShader?
         let blendAdditive: Bool
         let origin: SIMD2<Float>
         let scale: SIMD2<Float>
@@ -147,7 +149,11 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         var frames: [TexImage.TexFrame] = []
         /// mapsequence limitbehavior=mirror(시퀀스 → 시트 폴드 방식).
         var mapSeqMirror: Bool = false
-        /// 3D 마운트 배치(camera3D 씬 전용 — 2D 경로 미사용). 부모 노드 id·전-성분 트랜스폼·정적 가시성.
+        /// 3D는 부모 노드가 런타임에 해소된다. 2D는 파서가 해소한 xy에 저작 z와 각도를 합친다.
+        var model2D: simd_float4x4 {
+            Scene3DMath.modelMatrix(origin: SIMD3(origin, origin3D.z), angles: angles3D,
+                                    scale: SIMD3(scale, scale3D.z))
+        }
         var parent3D: Int? = nil
         var origin3D: SIMD3<Float> = .zero
         var scale3D: SIMD3<Float> = SIMD3(1, 1, 1)
@@ -168,14 +174,15 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         /// 출력 rgb 에 곱(알파 제외). 기본 1(무회귀). 2D/3D 파티클 공용(머티리얼 파스는 경로 무관).
         var overbright: Float = 1
         let scratch = DynamicVertexBuffer()  // per-frame 파티클 정점 재사용
-        /// E1(④): 2D 정사영 경로의 초기 가시성(SceneParticle.visible — 정적 스크립트 없음이면 이 값이
-        /// 종신, 무회귀). 3D 는 visible3D(별개 채널)를 계속 쓴다.
+        /// Authored visibility before any script evaluation. Both projections store the
+        /// per-frame result in visible3D to preserve it when a sibling is removed.
         var initialVisible: Bool = true
         /// SceneParticle.hiddenByAncestor — 영구 비가시 조상 상속(GPULayer 와 동일 규약).
         var hiddenByAncestor: Bool = false
         /// E1(④): visible 프로퍼티 스크립트 엔진(SceneParticle.visibleScript, F199) — encodeParticle 호출
         /// 전 per-frame 재평가로 draw 게이트. nil = 정적 visible(스크립트 없음, 무회귀).
         var visibleEngine: TextScriptEngine? = nil
+        var runtimeSlot: Int?
     }
     /// 텍스트 레이어(시계/날짜/곡정보): 흰 글리프 텍스처 + tint. 콘텐츠 스크립트(engine)는 매 프레임 재평가
     /// (F724 — 변경 시에만 재래스터). 프로퍼티 스크립트(propScripts, F218/F219)는 재래스터 없이 encodeText 가
@@ -222,6 +229,17 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 씬 공유 JSContext(mount 당 1개) — 모든 프로퍼티 스크립트가 `shared` 로 통신(주야 컨트롤러 등).
     /// The desktop app sets this from the user's decision before mounting.
     public var allowsSceneScripts = true
+    /// Stable display identity supplied before mount. A nil ID retains legacy single-screen storage.
+    public var screenID: String?
+    var scriptStorageDirectory: URL?
+    private var audioOutputEnabled: Bool?
+
+    /// The app elects one audible owner per installation. Muting duplicate transports keeps their
+    /// script hooks and playheads live, so reassigning ownership never needs a second scene mount.
+    public func setAudioOutputEnabled(_ enabled: Bool) {
+        audioOutputEnabled = enabled
+        sceneAudio?.setMuted(policyMuted || !enabled)
+    }
     var sceneScript: SceneScriptContext?
     private(set) var mountedResourceGrants: [String: String] = [:]
 
@@ -230,8 +248,11 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         return mountedResourceGrants.contains { current[$0.key] != $0.value }
     }
     /// Retained source model for runtime layer creation; renderer arrays remain stable slot owners.
+    private var cloneProjectID: String?
     var runtimeSceneDocument: SceneDocument?
     var runtimePackage: ScenePackage?
+    var runtimeGeometry = RuntimeGeometry()
+    var runtimeLayerSlots = Set<Int>()
     var runtimeScriptCommandsApplied = 0
     var runtimeTextureAnimations: [Int: SceneRuntimeTextureAnimationState] = [:]
     var runtimeCommandWarnings: Set<String> = []
@@ -439,7 +460,17 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             d.maxWidth = text.maxWidthValue
             return d
         }
-        return imageLayers + textLayers
+        let particleLayers = doc.particles.map { particle -> SceneScriptLayerDescriptor in
+            var descriptor = SceneScriptLayerDescriptor(
+                name: particle.name, visible: particle.visible,
+                origin: SIMD3(particle.origin3D.x, particle.origin3D.y, particle.origin3D.z),
+                scale: SIMD3(particle.scale3D.x, particle.scale3D.y, particle.scale3D.z),
+                angles: SIMD3(particle.angles3D.x, particle.angles3D.y, particle.angles3D.z),
+                solid: particle.isSolid, id: particle.id, parentId: particle.parent)
+            descriptor.isParticle = true
+            return descriptor
+        }
+        return imageLayers + textLayers + particleLayers
     }
 
     /// F535(F-50): 이 창이 프라이머리(NSScreen.screens.first = 메뉴 바) 화면에 있는지. 헤드리스
@@ -449,8 +480,11 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 겹쳐도 에코가 없어(SharedAudioCaptureCore 가 멀티-구독자) window != nil 만 검사한다. 여기서 다시
     /// 합치고 싶어지면 그 전에 F535/F536 주석부터 다시 읽을 것 — 재생과 읽기는 겹침 부작용이 다르다.
     static func isPrimaryScreenWindow(_ window: NSWindow?) -> Bool {
-        guard let screen = window?.screen, let primary = NSScreen.screens.first else { return false }
-        return screen == primary
+        guard let window, Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated {
+            guard let screen = window.screen, let primary = NSScreen.screens.first else { return false }
+            return screen == primary
+        }
     }
 
     // ── 씬 이벤트(클릭/미디어) ───────────────────────────────────────────────
@@ -530,6 +564,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
 
     /// 훅 이벤트 배달: eventJS 를 각 엔진 컨텍스트에서 평가해 호출 후 1회 재렌더 요청.
     @MainActor func dispatchSceneEvent(_ hook: String, eventJS: String) {
+        guard scenePausedAt == nil else { return }
         for e in eventEngines where e.hookNames.contains(hook) { e.callHook(hook, eventJS: eventJS) }
         mtkView?.needsDisplay = true
     }
@@ -542,6 +577,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 대상에만 배달한다(무바인딩 스크립트와 히트 기하 미확정 대상은 예외 — `DeliveryScope`).
     /// `only` = cursorClick 전용 제한(홀드 맵을 통과한 대상만) — nil 이면 제한 없음.
     @MainActor func dispatchPointerEvent(hook: String, x: Float, y: Float, only: Set<Int>? = nil) {
+        guard scenePausedAt == nil else { return }
         // F743(S-31): input.cursorWorldPosition/cursorScreenPosition/cursorLeftDown 폴ling 실데이터화
         // (screen 좌표는 포인터 UV×프로젝션 픽셀 근사 — ponytail: WE screen 기준 실측 부재).
         // 커서 상태 폴링은 **타겟팅과 무관**하다 — `input.*` 는 오브젝트 스코프가 아니다.
@@ -754,6 +790,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// **눈에 보이는 자리**에서 클릭된다. 단, 실물은 렌더 경로처럼 최상위 루트를 찾지 않고
     /// 현재 leaf의 `(origin−focus)·amount·depth`를 사용한다. 이 비대칭을 그대로 유지한다.
     @MainActor func updateHover(at p: SIMD2<Float>?) {
+        guard scenePausedAt == nil else { return }
         guard !hoverTargets.isEmpty else { return }
         var changed = false
         for i in hoverTargets.indices {
@@ -879,30 +916,34 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         return engines
     }
 
+    func addAnimationEventTarget(_ layer: GPULayer) {
+        guard let def = layer.def else { return }
+        let timelines = defEventTimelines(def)
+        let source: AnimationClipSource? = layer.puppet.flatMap { model in
+            model.animations.contains { !$0.events.isEmpty } ? .puppet(uid: layer.uid, model: model) : nil
+        }
+        let hooks = (layer.propScripts.map(\.engine) + layer.animLayerScripts.map(\.engine))
+            .filter { $0.hookNames.contains("animationEvent") }
+        guard !hooks.isEmpty, !timelines.isEmpty || source != nil else { return }
+        animEventTargets.append(AnimEventTarget(timelines: timelines, engines: hooks, clipSource: source))
+    }
+
+    func addAnimationEventTarget(_ bb: Billboard3D, definition: SceneLayer) {
+        let timelines = defEventTimelines(definition)
+        let engines = bb.scripts.map(\.engine)
+            + animLayerEngines(definition, currentLayerIndex: bb.layerIndex)
+        let hooks = engines.filter { $0.hookNames.contains("animationEvent") }
+        guard !timelines.isEmpty, !hooks.isEmpty else { return }
+        animEventTargets.append(AnimEventTarget(timelines: timelines, engines: hooks))
+    }
+
     func buildAnimationEventTargets(doc: SceneDocument) {
         animEventTargets = []
-        for gl in layers {
-            guard let def = gl.def else { continue }
-            let timelines = defEventTimelines(def)
-            let source: AnimationClipSource? = gl.puppet.flatMap { model in
-                model.animations.contains { !$0.events.isEmpty } ? .puppet(uid: gl.uid, model: model) : nil
-            }
-            let hookEngines = (gl.propScripts.map(\.engine) + gl.animLayerScripts.map(\.engine))
-                .filter { $0.hookNames.contains("animationEvent") }
-            guard !hookEngines.isEmpty, !timelines.isEmpty || source != nil else { continue }
-            animEventTargets.append(AnimEventTarget(timelines: timelines, engines: hookEngines, clipSource: source))
-        }
+        for layer in layers { addAnimationEventTarget(layer) }
         // 3D 씬 빌보드(2D 이미지 레이어 — 실물 젤다 눈꺼풀 blink 가 이 경로): 록스텝 def 로 결속.
-        for (i, bb) in billboards.enumerated() where i < billboardDefs.count {
-            let def = billboardDefs[i]
-            let timelines = defEventTimelines(def)
-            let engines = bb.scripts.map(\.engine)
-                + animLayerEngines(def, currentLayerIndex: doc.layers.firstIndex(of: def))  // F743(S-34)
-            let hookEngines = engines.filter { $0.hookNames.contains("animationEvent") }
-            guard !timelines.isEmpty, !hookEngines.isEmpty else { continue }
-            animEventTargets.append(AnimEventTarget(timelines: timelines, engines: hookEngines))
+        for (i, def) in billboardDefs.enumerated() where billboards.indices.contains(i) {
+            addAnimationEventTarget(billboards[i], definition: def)
         }
-        // 3D 씬 모델(실물 젤다 게스트/워커): 오브젝트 id 로 노드 스크립트 엔진·활성 클립을 결속.
         guard !doc.objects3D.isEmpty else { return }
         let nodeScripts = Dictionary(nodes3D.map { ($0.id, $0.scripts) }, uniquingKeysWith: { a, _ in a })
         let renderableByID = Dictionary(meshRenderables.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -930,6 +971,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 라이브 draw 틱: 각 타임라인의 누적 프레임이 (직전, 현재] 로 전진하며 지나친 마커를
     /// **같은 오브젝트의** 훅 엔진에만 발송. 일시정지 중엔 호출부가 차단(needsDisplay 재드로 방어).
     @MainActor func tickAnimationEvents(time: Float) {
+        guard scenePausedAt == nil else { return }
         guard !animEventTargets.isEmpty else { return }
         var fired = false
         for ti in animEventTargets.indices {
@@ -956,6 +998,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
 
     /// Sample the unwrapped phases used by the corresponding mesh, including scripted rates.
     @MainActor func tickClipAnimationEvents() {
+        guard scenePausedAt == nil else { return }
         for index in animEventTargets.indices {
             guard let source = animEventTargets[index].clipSource else { continue }
             typealias Clip = (events: [AnimationMarker], length: Float, mode: String)
@@ -1015,7 +1058,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         // `clickImpulse = 1` 로 남는다(`PointerButtonState.clickImpulse` — WapleCore/PointerHit.swift:280).
         // 골든 픽셀 방향: 캡처에 도달하는 라이브 입력의 **순감**이다 — 안 켜면 임펄스가 0으로
         // 고정되고(`PointerButtonState` 미주입 = 무클릭), 클릭이 없던 캡처는 종전과 동일하다.
-        guard capturePointerUV == nil else { return }
+        guard scenePausedAt == nil, effectiveCapturePointerUV == nil else { return }
         guard clickMonitor == nil else { return }
         // F725: g_PointerState(cursorripple/fluidsim) 를 쓰는 셰이더가 있는 씬도 JS 훅 없이 클릭 상태를
         // 받아야 한다. 이벤트 배달 자체는 dispatchPointerEvent 가 hook 보유 엔진으로만 하므로, 전역
@@ -1058,6 +1101,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     }
 
     @MainActor func deliverGlobalMouse(isDown: Bool) {
+        guard scenePausedAt == nil else { return }
         pointerButton.setDown(isDown)  // g_PointerState 라이브 배관(위치 무관 물리 버튼 상태) — 헤드리스는 모니터 미설치라 미도달.
         guard let p = pointerSceneCoords() else {
             // 창 밖(레터박스 포함)에서는 히트 오브젝트가 없다 — 뗌은 클릭이 아니고, 누름도
@@ -1100,7 +1144,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         // [2026-08-26] 전역 `SceneRenderer.capturePointerUV` → **인스턴스** 프로퍼티. 판정 자체는
         // 종전과 같고(핀 유무), 달라진 것은 "누구의 핀인가" 다 — 이제 남의 캡처가 이 인스턴스의
         // 폴러를 끄지 못한다(클래스 선언 [2026-08-26 정정] ②).
-        guard capturePointerUV == nil else { return }
+        guard scenePausedAt == nil, effectiveCapturePointerUV == nil else { return }
         let mediaHooks: Set<String> = ["mediaPlaybackChanged", "mediaPropertiesChanged",
                                        "mediaThumbnailChanged", "mediaTimelineChanged", "mediaStatusChanged"]
         func effectsWantArtwork(_ effects: [EffectGPU]) -> Bool {
@@ -1148,7 +1192,8 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
           MainActor.assumeIsolated {
             // F722: $mediaThumbnail/$mediaPreviousThumbnail 레이어용 라이브 아트워크 텍스처 갱신 —
             // 직전 트랙은 previous 로 이월. 온디맨드(정지) 씬도 새 아트워크가 보이도록 재드로 요청.
-            if let self, wantsArtwork, let device = self.device,
+            guard let self, self.scenePausedAt == nil else { return }
+            if wantsArtwork, let device = self.device,
                let tex = self.decodeArtworkTexture(artwork, device: device) {
                 self.mediaPreviousArtworkTexture = self.mediaArtworkTexture
                 self.mediaArtworkTexture = tex
@@ -1157,20 +1202,20 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             // 주색 추출 실패(디코드 불가)도 이벤트 생략 — 색 없는 썸네일 이벤트는 실물 소비자에 무의미.
             guard let p = ArtworkColors.palette(imageData: artwork) else { return }
             func v(_ c: SIMD3<Float>) -> String { "new Vec3(\(c.x), \(c.y), \(c.z))" }
-            self?.dispatchSceneEvent("mediaThumbnailChanged", eventJS: """
+            self.dispatchSceneEvent("mediaThumbnailChanged", eventJS: """
                 new MediaThumbnailEvent({ primaryColor: \(v(p.primary)), secondaryColor: \(v(p.secondary)), \
                 tertiaryColor: \(v(p.tertiary)), textColor: \(v(p.textColor)), \
                 highContrastColor: \(v(p.highContrast)), hasThumbnail: true })
                 """)
           }
         }
-        poller.start()
         mediaPoller = poller
+        poller.start()
     }
 
     /// 씬 오브젝트 순서의 병합 드로우 플랜(레이어/파티클/텍스트 인터리브). mount 에서 1회 구성.
     /// mesh3D: F721 ortho 하이브리드 — 2D(정사영) 씬의 .mdl 오브젝트를 씬 order 에 맞춰 인터리브 드로우.
-    struct DrawItem { enum Kind { case layer, particle, text, mesh3D }; let kind: Kind; let idx: Int }
+    struct DrawItem { enum Kind { case layer, particle, text, mesh3D, geometry }; let kind: Kind; let idx: Int }
     var drawPlan: [DrawItem] = []
     /// F721(S-12): ortho(2D) 씬 + .mdl 오브젝트 하이브리드 모드 — build3D 로 메시/노드만 적재(빌보드는
     /// 2D 레이어와 중복이라 폐기)하고 encodeDrawPlan 의 .mesh3D 아이템이 ortho 투영 메시 패스로 그린다.
@@ -1187,6 +1232,10 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 생성 직후 다시 먹인다 — 안 그러면 배경을 바꾸는 순간 음소거가 조용히 풀린다.
     var policyMuted = false
     var mtkView: MTKView?
+    private var isOffscreenMount = false
+    private var effectiveCapturePointerUV: SIMD2<Float>? {
+        capturePointerUV ?? (isOffscreenMount ? OffscreenCapture.scenePointerUV : nil)
+    }
     var device: MTLDevice?
     var queue: MTLCommandQueue?
     var lastPresentedTexture: MTLTexture?
@@ -1198,6 +1247,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     var colorGradingLUT: MTLTexture?
     var colorGradingPass: SceneColorGradingPass?
     var postProcessIntermediate: MTLTexture?
+    var cameraPathTimeline: CameraMotion.Timeline?
     var cameraFadeAlpha: Float = 0
     var cameraFadeTint = SIMD3<Float>.zero
     var pipeline: MTLRenderPipelineState?
@@ -1382,6 +1432,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 한 스레드에서만 쓰이고, 그 스레드가 mount 전에 한 번 쓴 뒤 읽기만 한다.
     /// (참고: `SnapshotPipeline.capturePointerUV` 는 이름이 같지만 **핀 값 상수** 0.5,0.5 다.)
     public var capturePointerUV: SIMD2<Float>?
+    var captureFitMode: FitMode?
     /// 직전 draw 프레임의 포인터 UV(g_PointerPositionLast — cursorripple 이전 위치). draw 종료 시 이월.
     /// 기본값은 pointerUV 와 한 쌍이다 — 실물 ctor `0x14017c784` 도 같은 자리에서 qword 0 을 심는다.
     var pointerUVLast = SIMD2<Float>(0, 0)
@@ -1441,17 +1492,15 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     func advanceCaptureCameraParallax(to targetTime: Float, clock: inout Float,
                                       step: Float = 1.0 / 30.0,
                                       eyeAt: (Float) -> SIMD2<Float>) {
-        guard parallaxEnabled else { return }
+        guard parallaxEnabled, targetTime.isFinite,
+              (0...OffscreenCapture.maximumSceneTime).contains(targetTime) else { return }
         if parallaxDelay <= 0 {
             advanceCameraParallax(dt: 0, eye: eyeAt(targetTime))
             clock = max(clock, targetTime)
             return
         }
-        while clock < targetTime - 1e-4 {
-            let dt = min(step, targetTime - clock)
-            let sampleTime = clock + dt
+        OffscreenCapture.advance(clock: &clock, to: targetTime, step: step) { dt, sampleTime in
             advanceCameraParallax(dt: dt, eye: eyeAt(sampleTime))
-            clock = sampleTime
         }
         // targetTime==0도 renderState 슬롯을 현재(중립 = 캔버스 중앙) focus에서 명시적으로 산출한다.
         if targetTime <= 0 { advanceCameraParallax(dt: 0, eye: eyeAt(0)) }
@@ -1571,7 +1620,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
 
     /// time(초) 시점의 카메라 줌(정적 값 + 키프레임 평가 — single 은 끝 클램프). 카메라 부재 = 1.
     func cameraZoom(at time: Float) -> Float {
-        cameraZoomAnim?.value(component: 0, atTime: time, base: cameraZoomBase) ?? cameraZoomBase
+        cameraPathTimeline?.pose(at: time)?.zoom ?? cameraZoomAnim?.value(component: 0, atTime: time, base: cameraZoomBase) ?? cameraZoomBase
     }
 
     /// time(초) 시점의 카메라 origin.xy(중심원점 씬픽셀). 스크립트 바인딩은 중립(미평가 → stale base 무시).
@@ -1591,7 +1640,8 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
 
     /// camera object가 있으면 그 runtime origin, 없으면 `scene.camera.eye.xy`를 쓴다.
     func baseCameraEye2D(at time: Float) -> SIMD2<Float> {
-        hasCameraObject2D ? cameraOrigin(at: time) : sceneCameraEye2D
+        if let eye = cameraPathTimeline?.pose(at: time)?.eye { return SIMD2(eye.x, eye.y) }
+        return hasCameraObject2D ? cameraOrigin(at: time) : sceneCameraEye2D
     }
 
     // ── runtime camera + exact shake ───────────────────────────────────────────────
@@ -1801,6 +1851,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     var skinBuffersFrameMemo: (time: Float, buffers: [Int: MTLBuffer])? = nil
     /// H1 스키닝: 커스텀 셰이더 CPU 프리스킨 버퍼 프레임 메모(prepare3DCustomSkinBuffers — V06 과 동일 근거).
     var customSkinFrameMemo: (time: Float, buffers: [Int: [Int: MTLBuffer]])? = nil
+    var coverage3D = Scene3DCoverage()
     var meshPipelineOver: MTLRenderPipelineState?      // premultiplied over(normal/translucent)
     var meshPipelineAdditive: MTLRenderPipelineState?
     var meshPipelineSkin: MTLRenderPipelineState?      // GPU 스키닝(mv_skin) over
@@ -1870,12 +1921,54 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         sceneAudio?.teardown()
     }
 
+    @MainActor private func installSceneView(in container: NSView, device: MTLDevice) {
+        let view = WapleMTKView(frame: container.bounds, device: device)
+        view.autoresizingMask = [.width, .height]
+        view.colorPixelFormat = .bgra8Unorm
+        view.framebufferOnly = false  // 누적(acc) → drawable blit 대상이 되려면 필요(컴포지션 합성)
+        view.isPaused = true
+        view.enableSetNeedsDisplay = true
+        view.delegate = self
+        // 라이브 데스크탑 프레젠트 상하 뒤집힘 보정(macOS 26+, 실기기 27 확인) — 캡처(readback)는
+        // drawable 을 안 타 무영향, 클릭 역매핑도 물리 좌표 기반이라 무영향(근거: SceneLivePresentationFix 상단 주석).
+        // F4: 조건부(true 일 때만) 대입 대신 항상 명시 대입 — 이후 재부모화/재동기화로 값이 되돌아가도
+        // WapleMTKView.viewDidMoveToWindow + draw(in:) 진입부가 이 기대값을 멱등 재확인한다.
+        view.layer?.isGeometryFlipped = SceneLivePresentationFix.needsDesktopFlipY
+        container.wantsLayer = true
+        container.addSubview(view)
+        self.mtkView = view
+        view.needsDisplay = true
+        // 시차/포인터 정규화는 렌더 뷰가 실제 속한 화면 기준(보조 모니터 지원). 마운트 시점엔
+        // window 가 아직 nil 일 수 있어 매 emit 시 지연 평가.
+        parallax.screenProvider = { [weak view] in view?.window?.screen }
+    }
+
     public func mount(in container: NSView, project: WallpaperProject) throws {
+        // Older capture clients passed an unattached container on their worker queue.
+        // Do not touch that view or construct an MTKView there.
+        guard Thread.isMainThread else { return try mountOffscreen(project: project) }
+        let size = MainActor.assumeIsolated { container.bounds.size }
+        try mountScene(project: project, container: container, drawableSize: size)
+    }
+
+    /// No AppKit view or event producer is created on the background capture queue.
+    public func mountOffscreen(project: WallpaperProject,
+                               drawableSize: CGSize = CGSize(width: 256, height: 144)) throws {
+        guard drawableSize.width.isFinite, drawableSize.height.isFinite,
+              (1...16_384).contains(drawableSize.width), (1...16_384).contains(drawableSize.height),
+              drawableSize.width * drawableSize.height <= 33_554_432 else {
+            throw OffscreenCapture.InputError.invalidDimensions
+        }
+        try mountScene(project: project, container: nil, drawableSize: drawableSize)
+    }
+
+    private func mountScene(project: WallpaperProject, container: NSView?, drawableSize: CGSize) throws {
         teardown()
         if let id = project.libraryUserStateID {
             mountedResourceGrants = UserPropertyStore.resourceGrants(id: id)
         }
-        let mountWindow = container.window
+        let mountWindow = container.flatMap { view in MainActor.assumeIsolated { view.window } }
+        isOffscreenMount = container == nil
         hasMissingRequiredSharedAssets = false
         scenePausedAt = nil
         drawGateOccludedSince = nil   // 마운트 재사용 대비 가림 게이트 추적 리셋(stale 시각으로 오보정 방지)
@@ -1956,7 +2049,8 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                     id: project.userStateID,
                     projectDefaults: baseProps,
                     presetOverrides: project.presetOverrides,
-                    presetResourceRoot: project.presetFolderURL
+                    presetResourceRoot: project.presetFolderURL,
+                    presetResourceRoots: project.presetResourceRoots
                 ), sceneFileName: project.fileName)
             }
         } catch {
@@ -1964,6 +2058,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             throw error
         }
         // 조건 변형 텍스처(TEXB0004, 예 tuniccolor) 선택용 유효 프로퍼티 스냅샷:
+        cloneProjectID = project.userStateID
         runtimeSceneDocument = doc
         runtimePackage = package
         // project.json 기본값 + 유저/프리셋 오버라이드(LibraryViewModel 유효값 계산과 동형).
@@ -1971,7 +2066,8 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         let overrides = UserPropertyStore.overrides(
             id: project.userStateID,
             presetOverrides: project.presetOverrides,
-            presetResourceRoot: project.presetFolderURL
+            presetResourceRoot: project.presetFolderURL,
+            presetResourceRoots: project.presetResourceRoots
         )
         let effectiveProperties = WallpaperProperties.applying(overrides: overrides, to: baseProps)
         variantProperties = Dictionary(
@@ -2121,13 +2217,14 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         // reflectionSnapshotPool 은 teardown·mount **양쪽 모두**에서 빠져 마운트마다 누적됐다.
         releasePooledGPUTextures()
         automaticProjection = doc.orthoAuto
-        let projection = Self.projectionSize(document: doc, drawable: container.bounds.size)
+        let projection = Self.projectionSize(document: doc, drawable: drawableSize)
         projW = projection.x; projH = projection.y
         projAspect = projW / projH
         // camera 의사-오브젝트가 있으면 그것이 우선이고, 없으면 투영 종류와 무관하게 보존한
         // scene.camera.eye를 쓴다. 2D/3D 경로 자체의 게이트는 doc.camera3D가 계속 맡는다.
         let sceneEye2D = SIMD2<Float>(doc.sceneCamera?.eye.x ?? 0, doc.sceneCamera?.eye.y ?? 0)
         applyCameraObjects(doc.cameraObjects, sceneCameraEye: sceneEye2D)
+        cameraPathTimeline = doc.cameraObjects.isEmpty ? CameraMotion.Timeline(paths: doc.cameraPaths) : nil
         sceneZoom = doc.zoom   // F744(S-18): 씬 전역 줌(사용 지점에서 >0 새니타이즈)
         // 씬 공유 JSContext — 3D 오브젝트/빌보드 스크립트와 2D buildLayers/buildTexts/효과 스크립트가 공유.
         // **build3D 보다 먼저** 생성해야 3D 스크립트가 shared 통신 컨텍스트에 로드된다(태양계 Main 컨트롤러가
@@ -2135,13 +2232,14 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         let scriptLayerDescriptors = Self.sceneScriptLayers(from: doc)
         // F810(S-7 잔여): localStorage 디스크 영속은 라이브 마운트 한정(container.window != nil —
         // sceneAudio :1221 과 동일 판정). 헤드리스 캡처(스냅샷)는 환경 잔존 상태가 렌더를 오염시키지
-        // 않게 인메모리 유지(결정성 계약). 멀티모니터는 같은 씬 id 파일을 공유(원자 쓰기, 최종자 승).
+        // 않게 인메모리 유지(결정성 계약). 기존 공용 값은 화면마다 한 번 복사하고 global 만 계속 공유한다.
         if allowsSceneScripts {
             sceneScript = SceneScriptContext(layers: scriptLayerDescriptors,
                                              soundNames: doc.sounds.map { $0.name },
                                              width: projW, height: projH,
                                              localStorageStore: mountWindow != nil
-                                                 ? ScriptLocalStorage(sceneId: project.userStateID) : nil)
+                                                 ? ScriptLocalStorage(sceneId: project.userStateID, screenId: screenID,
+                                                                      baseDirectory: scriptStorageDirectory) : nil)
         }
         sceneScript?.installBoundUserShortcuts(runtimeBoundUserShortcutNames)
         sceneScript?.onOpenUserShortcut = runtimeUserShortcutHandler
@@ -2149,26 +2247,20 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         sceneScriptBaseDescriptors = scriptLayerDescriptors  // F743(S-35): 라이브 갱신 기준 배열
         sceneScriptImageLayerCount = doc.layers.count  // F723: 텍스트 read-back 인덱스 오프셋(이미지→텍스트 순)
         forwardLit = false  // 마운트 재사용 대비 기본값(2D 브랜치에서만 활성화)
-        // 3D 씬(camera3D + .mdl 오브젝트): 메시 + 빌보드(2D 이미지 레이어) + 오브젝트/그룹 프로퍼티 스크립트.
+        // 원근 카메라를 지정한 이미지 전용 장면도 빌보드의 부모 변환과 청취자 위치를 공유한다.
         // 메시/빌보드가 하나도 안 올라오면(로드 실패) 기존 2D 폴백 유지.
-        if let cam = doc.camera3D, !doc.objects3D.isEmpty {
+        if let cam = doc.camera3D, !doc.objects3D.isEmpty || !doc.layers.isEmpty || !doc.particles.isEmpty || !doc.texts.isEmpty {
             // 3D 카메라는 camera 의사-오브젝트가 우선이다(게이트 통과 시) — scene.camera 는 WE 에디터의
             // 수동 카메라라 씬이 실제로 그리는 구도와 다르다. 근거·게이트·A/B 는 camera3DFromObject 주석.
             camera3D = Self.camera3DFromObject(doc.cameraObjects, base: cam) ?? cam
             build3D(doc: doc, package: package, device: device)
-            is3D = !meshRenderables.isEmpty || !billboards.isEmpty
+            is3D = !meshRenderables.isEmpty || !billboards.isEmpty || !doc.particles.isEmpty
             // 3D 씬 파티클: 기존 CPU 시뮬(buildParticles 공용) 로 구동, encode3D 가 원근 빌보드로 렌더.
             // 종전엔 이 배선이 없어 3D 씬의 파티클 오브젝트가 전량 드롭됐다(B3 분석 §최중요 갭).
             if is3D {
                 particleSystems = buildParticles(doc: doc, package: package, device: device)
-                if !particleSystems.isEmpty {
-                    hasParticles = true
-                    particle3DClock = 0   // 시뮬 t=0 기준. encode3D 가 매 프레임 time 까지 서브스텝(캡처 단일 프레임 포함).
-                    particle3DAdditive = particle3DPipeline(additive: true, device: device)
-                    particle3DTranslucent = particle3DPipeline(additive: false, device: device)
-                    particle3DFogAdditive = particle3DFogPipeline(additive: true, device: device)
-                    particle3DFogTranslucent = particle3DFogPipeline(additive: false, device: device)
-                }
+                particle3DClock = 0
+                ensureParticlePipelines(for: particleSystems, device: device)
             }
         }
         // F721(S-12): ortho(2D) 씬의 3D 모델 오브젝트 하이브리드. ortho 씬은 parseCamera 가 camera3D=nil
@@ -2229,24 +2321,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                 litNearestPipeline = try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: ldesc) }
             }
             particleSystems = buildParticles(doc: doc, package: package, device: device)
-            if !particleSystems.isEmpty {
-                hasParticles = true
-                additivePipeline = particlePipeline(additive: true, device: device)
-                translucentPipeline = particlePipeline(additive: false, device: device)
-                // 감사 V07: noInterp 시스템이 있을 때만 nearest 변형 빌드(미빌드 시 encodeParticle 선형 폴터).
-                if particleSystems.contains(where: { $0.noInterp }) {
-                    additiveNearestPipeline = particlePipeline(additive: true, nearest: true, device: device)
-                    translucentNearestPipeline = particlePipeline(additive: false, nearest: true, device: device)
-                }
-                // REFRACT 시스템이 있으면 굴절 파이프라인 빌드(스냅샷 재샘플). 블렌드 변형은 실제 필요한
-                // 쪽만(C4-(iii): additive+REFRACT 코퍼스 10씬 — translucent 뿐이던 종전 가정 반박).
-                if particleSystems.contains(where: { $0.refract && $0.normalTexture != nil && !$0.blendAdditive }) {
-                    refractParticlePipeline = refractParticlePipelineBuild(additive: false, device: device)
-                }
-                if particleSystems.contains(where: { $0.refract && $0.normalTexture != nil && $0.blendAdditive }) {
-                    refractParticlePipelineAdditive = refractParticlePipelineBuild(additive: true, device: device)
-                }
-            }
+            ensureParticlePipelines(for: particleSystems, device: device)
             textLayers = buildTexts(doc: doc, package: package, device: device)
             // H4: REFRACT 이미지 레이어 파이프라인 빌드(레이어 중 하나라도 refract 활성 시).
             if layers.contains(where: { $0.refract.enabled && $0.refract.normalTexture != nil }) {
@@ -2272,61 +2347,11 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             drawPlan = Array(drawPlan.prefix(n))
         }
 
-        // ── 격리 계약(2026-08-19, 엄격 동시성) ───────────────────────────────────────
-        // **이 뷰 생성 경로는 nonisolated 로 남겨야 한다. mount/captureFrames/teardown 에
-        // @MainActor 를 붙이지 마라.** AppDelegate.captureSceneStill(F486)이 마운트(셰이더 컴파일)와
-        // captureFrames(GPU 대기)를 백그라운드 큐에서 부르기 때문이다 — 종전에 그 둘을 main.sync 로
-        // 돌려 무거운 씬에서 메뉴/라이브러리 창이 수 초 정지했던 것(F049)이 F486 이 고친 결함이고,
-        // 여기에 격리를 붙이면 그 호출부(nonisolated)가 컴파일되지 않아 F486 이 자동으로 되돌아간다.
-        // (AppDelegate 쪽은 NSView 할당만 메인에 잠깐 다녀오고 나머지는 큐에 남겨 두었다 —
-        //  그 파일의 captureSceneStill 주석 "⚠️ 남는 긴장" 이 이 계약을 요청한 것이다.)
-        //
-        // 그래서 아래 MTKView 생성·프로퍼티 대입은 "메인 액터 API 를 비격리 컨텍스트에서 호출"
-        // 진단을 계속 낸다. 그건 표기 누락이 아니라 **의도된 오프메인 경로**다. 안전 근거는 F486 의
-        // 관찰 그대로다: 이 컨테이너는 어떤 창에도 속하지 않아 창 계층에 들어가지 않고, draw/이벤트가
-        // 발생하지 않으며(isPaused=true + enableSetNeedsDisplay), 캡처는 커맨드 인코딩과 readback 뿐이다.
-        // 라이브 데스크탑 경로는 반대로 항상 메인에서 마운트된다(AppDelegate.applyResolved).
-        // 이 진단을 없애려면 표기가 아니라 설계를 바꿔야 한다 — 캡처 경로를 뷰 없는 오프스크린
-        // 렌더 타깃으로 분리하는 것(그러면 AppKit 의존이 사라진다). 지금 규모의 변경은 별도 작업이다.
-        //
-        // [2026-08-25] **위 금지는 그대로 유효하다.** 다만 이 파일의 진단 38건 중 **13건은 이 계약과
-        // 무관했다** — 라이브 경로에서만 도는 멤버(포인터 좌표 변환·호버·시차·이벤트 디스패치·
-        // 커서 시뮬레이션)가 표기 없이 섞여 있어서, 실제 오프메인 계약이 무엇인지 이 주석만으로는
-        // 가려낼 수 없었다. 그 13건에 `@MainActor` 를 달아 **컴파일러가 경계를 지키게** 했다.
-        //
-        // 분류는 추측이 아니라 컴파일러가 했다: 후보에 표기를 달고 빌드해, `mount` 가 부르는 것
-        // (`isPrimaryScreenWindow`·`startPointerMonitor`·`startClickMonitorIfNeeded`·
-        //  `startMediaPollingIfNeeded`)과 CLI 캡처가 부르는 것(`pause` — `SnapshotPipeline:149`)이
-        // 에러로 튀어나오면 표기를 뺐다. 남은 25건이 **진짜 오프메인 계약**이고, 그건 위 문단대로
-        // 설계를 바꿔야 없어진다.
-        //
-        // 모니터 **설치 함수**(`startPointerMonitor`/`startClickMonitorIfNeeded`)와 그것이 등록하는
-        // **콜백**은 갈라진다: 설치는 `mount` 에서 오므로 비격리로 남고, 콜백은 AppKit 전역 모니터가
-        // 메인에서 배달하므로 `MainActor.assumeIsolated` 로 못 박았다(미디어 폴러 콜백 4종도 같다).
-        // 이 갈래를 하나로 합치려 들면 둘 중 하나가 반드시 거짓이 된다.
-        //
-        // 즉 이 자리는 이제 "표기를 안 붙인 곳" 이 아니라 **"붙일 수 없는 곳"** 이다.
-        // 여기에 `@MainActor` 를 붙이면 `AppDelegate.captureSceneStill` 이 컴파일되지 않는다 —
-        // 그게 이 계약의 기계적 증명이다.
-        let view = WapleMTKView(frame: container.bounds, device: device)
-        view.autoresizingMask = [.width, .height]
-        view.colorPixelFormat = .bgra8Unorm
-        view.framebufferOnly = false  // 누적(acc) → drawable blit 대상이 되려면 필요(컴포지션 합성)
-        view.isPaused = true
-        view.enableSetNeedsDisplay = true
-        view.delegate = self
-        // 라이브 데스크탑 프레젠트 상하 뒤집힘 보정(macOS 26+, 실기기 27 확인) — 캡처(readback)는
-        // drawable 을 안 타 무영향, 클릭 역매핑도 물리 좌표 기반이라 무영향(근거: SceneLivePresentationFix 상단 주석).
-        // F4: 조건부(true 일 때만) 대입 대신 항상 명시 대입 — 이후 재부모화/재동기화로 값이 되돌아가도
-        // WapleMTKView.viewDidMoveToWindow + draw(in:) 진입부가 이 기대값을 멱등 재확인한다.
-        view.layer?.isGeometryFlipped = SceneLivePresentationFix.needsDesktopFlipY
-        container.wantsLayer = true
-        container.addSubview(view)
-        self.mtkView = view
-        view.needsDisplay = true
-        // 시차/포인터 정규화는 렌더 뷰가 실제 속한 화면 기준(보조 모니터 지원). 마운트 시점엔
-        // window 가 아직 nil 일 수 있어 매 emit 시 지연 평가.
-        parallax.screenProvider = { [weak view] in view?.window?.screen }
+        // F486 keeps shader compilation and readback off the main queue. Only the live mount
+        // supplies a container, so stills need neither MTKView creation nor view hierarchy changes.
+        if let container {
+            MainActor.assumeIsolated { installSceneView(in: container, device: device) }
+        }
 
         parallaxEnabled = doc.parallaxEnabled
         orthographicScene = doc.orthographic
@@ -2350,12 +2375,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         effectVertexBuffer = device.makeBuffer(bytes: fullscreenQuad, length: MemoryLayout<SIMD2<Float>>.stride * fullscreenQuad.count)
         // 변환 효과용 인터리브드 쿼드(triangleStrip): pos.xyz + uv.xy. uv 는 손-포팅 vert(ev_main)의
         // ((p+1)*0.5, 1-(p+1)*0.5) 매핑과 동일하게 매칭(오라클 픽셀 일치 보장).
-        let interleaved: [Float] = [
-            -1, -1, 0,  0, 1,
-             1, -1, 0,  1, 1,
-            -1,  1, 0,  0, 0,
-             1,  1, 0,  1, 0,
-        ]
+        let interleaved = Self.effectQuad(halfWidth: 1, halfHeight: 1)
         effectQuadInterleaved = device.makeBuffer(bytes: interleaved, length: MemoryLayout<Float>.stride * interleaved.count)
         // F1(flip①): 같은 포지션, uv 는 표준 quadVertices 규약(TL=uv(0,0))으로 반전 — 커스텀 2D 레이어 전용.
         let interleavedLayer: [Float] = [
@@ -2366,14 +2386,19 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         ]
         customLayerQuadInterleaved = device.makeBuffer(bytes: interleavedLayer, length: MemoryLayout<Float>.stride * interleavedLayer.count)
         shouldAnimate = hasEffects || hasParticles || hasScriptedText || hasAnimations || has3DScripts || hasVideoLayer
+            || cameraPathTimeline != nil
             || cameraZoomAnim != nil  // 카메라 줌 인트로(single)도 연속 재생 필요
             || cameraShakeEnabled     // camerashake 전역 지터는 t 의존 → 연속 재생 필요
         if shouldAnimate {
-            view.isPaused = false
-            view.enableSetNeedsDisplay = false
+            if let view = mtkView {
+                MainActor.assumeIsolated {
+                    view.isPaused = false
+                    view.enableSetNeedsDisplay = false
+                    view.preferredFramesPerSecond = SceneRenderSettings.maxFPS.rawValue
+                }
+            }
             // w5d-feature-gaps: 하드코딩 30 대신 사용자 설정(기본 30 — 무회귀). 비디오/웹은 자체
             // 페이싱이라 미적용 — 씬 렌더만 이 상한을 탄다.
-            view.preferredFramesPerSecond = SceneRenderSettings.maxFPS.rawValue
             startTime = CFAbsoluteTimeGetCurrent()
             lastFrameTime = startTime
         }
@@ -2389,12 +2414,22 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         // scriptWantsAudio 승격이 반영된다 — 종전에는 mount 말미 생성이라 훅 배달이 누락됐다.
         // F535(F-50): 멀티모니터에서 동일 씬이 여러 화면에 마운트되면 화멻다 SceneAudioPlayer 가 생겨
         // 같은 사운드가 마운트 시차만큼 어긋나 N중 재생(에코) — 프라이머리(메뉴 바) 화멻만 재생.
-        if Self.isPrimaryScreenWindow(mountWindow), !doc.sounds.isEmpty {
+        // Explicit ownership also admits a unique secondary scene. Preserve the primary-only
+        // default for legacy callers, and never start an audio transport during capture.
+        if mountWindow != nil, (audioOutputEnabled != nil || Self.isPrimaryScreenWindow(mountWindow)), !doc.sounds.isEmpty {
             let audio = SceneAudioPlayer()
             // stage 3①: **start 보다 먼저** 먹인다. 나중에 먹이면 첫 곡이 소리부터 내고 꺼진다.
-            audio.setMuted(policyMuted)
+            audio.setMuted(policyMuted || audioOutputEnabled == false)
             // F214: volume 프로퍼티 스크립트(오디오/페이드 구동, 실측 12건) — 엔진은 씬 공유 컨텍스트에서
             // 생성(makeScriptEngine, top-level 사이드이펙트 즉시 실행). tick(time:) 이 draw 루프에서 재평가.
+            if doc.sounds.contains(where: { $0.spatialization }) {
+                let camera = camera3D.map { c in
+                    ResolvedCamera3DFrame(eye: SIMD3(c.eye.x, c.eye.y, c.eye.z),
+                        center: SIMD3(c.center.x, c.center.y, c.center.z),
+                        up: SIMD3(c.up.x, c.up.y, c.up.z), fov: c.fov)
+                }
+                updateSceneListener(audio, camera: camera, eye2D: sceneCameraEye2D)
+            }
             audio.start(sounds: doc.sounds, package: package,
                         settingVolume: VideoSettings.volume(id: project.id),
                         volumeEngine: { [weak self] snd in
@@ -2414,7 +2449,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         if hasCursorMoveHook || !hoverTargets.isEmpty {
             startPointerMonitor()  // 이미 켜져 있으면 no-op(내부 nil 가드)
         }
-        if container.window != nil, doc.spritesheetRefreshSync,
+        if mountWindow != nil, doc.spritesheetRefreshSync,
            let frameTime = layers.first(where: { !$0.frames.isEmpty })?.frames.first?.time {
             let now = CFAbsoluteTimeGetCurrent()
             let delay = Self.initialSpriteRefreshDelay(now: now, frameTime: Double(frameTime))
@@ -2422,7 +2457,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             startTime += delay
             let generation = sceneMountGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.sceneMountGeneration == generation else { return }
+                guard let self, self.sceneMountGeneration == generation, self.scenePausedAt == nil else { return }
                 self.mtkView?.needsDisplay = true
             }
         }
@@ -2453,7 +2488,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                     // 콜백은 렌더 루프 밖(캡처 큐)이라 그 값을 들고 올 수 없다. 공급자가 ~30Hz 로
                     // 도는 것과 렌더가 보통 60Hz 인 것의 차이는 시상수를 2배 늘리는 정도이고,
                     // 헤드리스 캡처는 공급자를 아예 안 켜므로 골든 결정성에는 영향이 없다.
-                    guard let renderer = self else { return }
+                    guard let renderer = self, renderer.scenePausedAt == nil else { return }
                     let now = ProcessInfo.processInfo.systemUptime
                     let elapsed = now - (renderer.lastAudioFrameUptime ?? now - 1.0 / 30)
                     renderer.lastAudioFrameUptime = now
@@ -2465,7 +2500,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                     renderer.setSpectrumBands(out)
                     renderer.sceneScript?.setAudio(left64: out.left64, right64: out.right64)
                 } else {
-                    guard let renderer = self else { return }
+                    guard let renderer = self, renderer.scenePausedAt == nil else { return }
                     let bins = AudioSpectrum16.downsample16(spec)
                     renderer.currentSpectrum = AudioSpectrum16(left: bins, right: bins)
                     // U/AA: 이 가지는 종전에 32/64 유니폼을 **아예 안 채웠다**(g_AudioSpectrum32/64 가
@@ -2516,7 +2551,8 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 새고 있었다. 근거: spec/golden/nondeterminism.json → oracle.nondet.rootCause.
     func startPointerMonitor() {
         // [2026-08-26] 전역 `SceneRenderer.capturePointerUV` → **인스턴스** 프로퍼티(선언부 정정 문단).
-        if let pinned = capturePointerUV {
+        guard scenePausedAt == nil else { return }
+        if let pinned = effectiveCapturePointerUV {
             pointerUV = pinned
             pointerUVLast = pinned
             return
@@ -2530,10 +2566,11 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     }
 
     @MainActor func updateParallax(_ off: CGPoint) {
+        guard scenePausedAt == nil else { return }
         // 이중 안전망: 핀이 걸린 상태에서 어떤 경로로든 라이브 오프셋이 들어오면 무시한다.
         // [2026-08-26] 인스턴스 핀을 읽는다 — 종전 전역 읽기가 이 `@MainActor` 자리에서
         // 백그라운드 캡처의 쓰기와 레이스를 이뤘다(선언부 정정 ①).
-        if let pinned = capturePointerUV {
+        if let pinned = effectiveCapturePointerUV {
             pointerUV = pinned
             pointerUVLast = pinned
             return
@@ -2652,7 +2689,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         // 가림 시 애니메이션 정지(배터리) + 오디오 캡처 중지(F289) + 클록 동결(F290).
         // drawable 획득 전에 검사해 drawable 낭비/stall 방지.
         let animGated = hasEffects || hasParticles || hasScriptedText || hasAnimations || has3DScripts
-            || hasVideoLayer || cameraZoomAnim != nil || cameraShakeEnabled
+            || hasVideoLayer || cameraZoomAnim != nil || cameraShakeEnabled || cameraPathTimeline != nil
         let occluded = animGated && view.window?.occlusionState.contains(.visible) == false
         handleOcclusionGate(occluded: occluded,
                             stopAudio: { [weak self] in self?.occlusionStopAudio() },
@@ -2706,7 +2743,10 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             refreshScriptedTexts(device: device, time: time)
             if ortho3DHybrid { evaluate3DScripts(time: time) }
         }
-        sceneAudio?.tick(time: time)
+        if scenePausedAt == nil, let sceneAudio {
+            if sceneAudio.hasSpatialSound { updateSceneListener(sceneAudio, camera: cameraFrame3D, eye2D: frameEye2D) }
+            sceneAudio.tick(time: time)
+        }
 
         // 3D 씬: 메시 + 빌보드 패스(뎁스, per-frame 스크립트) → scene-global finalizer.
         if is3D {
@@ -2721,11 +2761,12 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                 cb.commit(); return
             }
             pushLiveSceneLayers()  // F811(S-35): 3D 빌보드 라이브 채널 소비(2D :1448 과 동일 — JS thisScene.layers 갱신)
+            consumeSceneRuntimeCommands()
             guard finalizeScene(
                 source: acc,
                 destination: drawable.texture,
                 commandBuffer: cb,
-                device: device) else {
+                device: device, time: time) else {
                 logDrawFailureOnce("3d-finalize", "3D finalizeScene 실패 — 프레임 스킵")
                 cb.commit()
                 return
@@ -2744,6 +2785,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
 
         // 효과 있는 레이어는 오프스크린 베이스→효과 패스 후 결과 텍스처로 교체.
         publishSceneRuntimeSnapshots(time: time)
+        evaluateParticleScripts(time: time)
         consumeSceneRuntimeCommands()
         let displayTextures = buildDisplayTextures(device: device, time: time, cb: cb)
         let textTextures = buildTextDisplayTextures(device: device, time: time, cb: cb)  // F741(S-13)
@@ -2817,6 +2859,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                                                 particleSystems[idx].sim.emissionPaused = scriptParticleEmissionPaused[idx] ?? false
                                                 return particleSystems[idx].sim.step(dt)
                                             },
+                                            particleVisible: { [self] in particleSystems[$0].visible3D },
                                             aspectScale: &aspectScale) else {
             logDrawFailureOnce("2d-drawplan", "encodeDrawPlan 실패 — 프레임 스킵")
             cb.commit(); return
@@ -2824,11 +2867,14 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         finalEnc.endEncoding()
         if scenePausedAt == nil { tickClipAnimationEvents() }
         pushLiveSceneLayers()  // F743(S-35): JS thisScene.layers 라이브 갱신(다음 프레임 스크립트 독해용)
+        // Image/effect property scripts run during encoding. Drain after the last draw item
+        // releases its indices so postprocessing sees this frame's settings.
+        consumeSceneRuntimeCommands()
         guard finalizeScene(
             source: acc,
             destination: drawable.texture,
             commandBuffer: cb,
-            device: device) else {
+            device: device, time: time) else {
             logDrawFailureOnce("2d-finalize", "2D finalizeScene 실패 — 프레임 스킵")
             cb.commit()
             return
@@ -2894,7 +2940,9 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     public func captureFrames(width: Int, height: Int, times: [Float], toDir: URL) -> [URL] {
         // 비디오 레이어는 이제 일반 레이어로 합성된다(스왑 아님) — buildDisplayTextures 가 각 time 의
         // 비디오 프레임(헤드리스=AVAssetImageGenerator@scene-time, 결정적)을 형제 레이어와 함께 렌더한다.
-        guard let device, let queue, pipeline != nil, let target = makeOffscreenBGRA(width, height, device) else { return [] }
+        guard OffscreenCapture.validSize(width: width, height: height), OffscreenCapture.validTimes(times),
+              let device, let queue, pipeline != nil,
+              let target = makeOffscreenBGRA(width, height, device) else { return [] }
         let savedProjection = SIMD2(projW, projH)
         let savedPuppetPhases = puppetCascadePhase
         let savedPuppetTimes = puppetCascadeLastTime
@@ -2922,9 +2970,26 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         let savedPendingInteraction: [Int: PresentedInteractionGeometry]? = preserveLiveInteraction
             ? pendingInteractionGeometry : nil
         defer {
-            if let savedPointerTargets { pointerTargets = savedPointerTargets }
-            if let savedHoverTargets { hoverTargets = savedHoverTargets }
-            if let savedPendingInteraction { pendingInteractionGeometry = savedPendingInteraction }
+            // Capture can run scripts that add, destroy and reuse a slot. Restore the hit regions
+            // only for the very same engine, never for a new object with the previous slot number.
+            if let savedPointerTargets, let savedHoverTargets, let savedPendingInteraction {
+                let pointers = Dictionary(uniqueKeysWithValues: savedPointerTargets.map { (ObjectIdentifier($0.engine), $0) })
+                let hovers = Dictionary(uniqueKeysWithValues: savedHoverTargets.map { (ObjectIdentifier($0.engine), $0) })
+                var retained = Set<Int>()
+                for i in pointerTargets.indices {
+                    if let saved = pointers[ObjectIdentifier(pointerTargets[i].engine)] {
+                        pointerTargets[i] = saved
+                        if let slot = saved.descriptorIndex { retained.insert(slot) }
+                    } else { pointerTargets[i].scope = .unhittable }
+                }
+                for i in hoverTargets.indices {
+                    if let saved = hovers[ObjectIdentifier(hoverTargets[i].engine)] {
+                        hoverTargets[i] = saved
+                        retained.insert(saved.descriptorIndex)
+                    } else { hoverTargets[i].scope = .unhittable }
+                }
+                pendingInteractionGeometry = savedPendingInteraction.filter { retained.contains($0.key) }
+            }
         }
         // 캡처는 라이브 재생 상태를 읽거나 오염시키지 않고 **중립 초점**에서 매 호출을 재현한다.
         // (H4/H5) 종전 `.zero` 는 마운트 기본과는 같았지만 그 기본 자체가 최대 편향이었다.
@@ -2940,22 +3005,35 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         }
         var captureParallaxClock: Float = 0
         frameDT = 1.0 / 30.0  // g_Frametime: 캡처는 시뮬 스텝과 동일 고정 dt(결정적 — 라이브 dt 오염 차단)
-        // 3D 씬: 메시 + 빌보드 패스(뎁스). per-frame 스크립트 평가로 각 time 마다 갱신(궤도/인트로 애니).
+        // Runtime commands and both draw paths must address the same fresh simulator. Restoring
+        // the full value also restores child histories, live emission gates and 3D visibility.
+        let framePlan = OffscreenCapture.framePlan(times)
+        let savedSystems = particleSystems
+        let savedEmission = scriptParticleEmissionPaused
+        let savedVisibility = scriptParticleVisible
+        let savedClock = particle3DClock
+        for i in particleSystems.indices {
+            particleSystems[i].sim = particleSystems[i].freshSimulator()
+        }
+        particle3DClock = 0
+        defer {
+            // Scripts can create/destroy layers during capture. Restore only the live simulators
+            // that survived, even when their indices shifted or a deleted slot was reused.
+            let indices = Dictionary(savedSystems.indices.map {
+                (ObjectIdentifier(savedSystems[$0].scratch), $0)
+            }, uniquingKeysWith: { first, _ in first })
+            for index in particleSystems.indices {
+                guard let old = indices[ObjectIdentifier(particleSystems[index].scratch)] else { continue }
+                particleSystems[index].sim = savedSystems[old].sim
+                particleSystems[index].visible3D = savedSystems[old].visible3D
+                scriptParticleEmissionPaused[index] = savedEmission[old]
+                scriptParticleVisible[index] = savedVisibility[old]
+            }
+            particle3DClock = savedClock
+        }
         if is3D {
-            // 파티클 캡처는 라이브 sim 상태를 건드리지 않고 프레시(clock=0)에서 0→t 를 재현한다(감사 I1: 라이브
-            // 렌더러 재사용 시 stale clock=T 로 t 가 아닌 현재 프레임이 잡히던 결함). struct 값복사로 저장·복원.
-            let savedSims = particleSystems.map { $0.sim }
-            let savedClock = particle3DClock
-            for i in particleSystems.indices {
-                particleSystems[i].sim = particleSystems[i].freshSimulator()
-            }
-            particle3DClock = 0
-            defer {
-                for i in particleSystems.indices { particleSystems[i].sim = savedSims[i] }
-                particle3DClock = savedClock
-            }
             var urls: [URL] = []
-            for t in times.sorted() {
+            for (t, fileName) in framePlan {
                 var cameraFrame3D: ResolvedCamera3DFrame?
                 // 30Hz replay의 각 substep에서 scripts/pose/shake를 한 번 평가하고, 마지막 결과를
                 // encode에 재사용한다. parallax가 꺼졌으면 아래 fallback이 요청 시각을 한 번 평가한다.
@@ -2984,11 +3062,12 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                       encode3D(into: source, cb: cb, device: device, time: t,
                                particleDelta: nil, cameraFrame: cameraFrame3D) else { continue }
                 pushLiveSceneLayers()  // F811(S-35): 라이브 draw 와 동일 — 캡처 프레임 간 스크립트 연속성(2D F743 과 동형)
+                consumeSceneRuntimeCommands()
                 guard finalizeScene(
                     source: source,
                     destination: target,
                     commandBuffer: cb,
-                    device: device) else {
+                    device: device, time: t) else {
                     cb.commit()
                     continue
                 }
@@ -2996,24 +3075,21 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                 cb.commit()
                 cb.waitUntilCompleted()
                 guard cb.status == .completed else { continue }
-                let url = toDir.appendingPathComponent(OffscreenCapture.frameFileName(for: t, among: times))
+                let url = toDir.appendingPathComponent(fileName)
                 if writeFramePNG(target, width: width, height: height, to: url) { urls.append(url) }
             }
             return urls
         }
-        var sims = particleSystems.map { $0.freshSimulator() }
         var simTime: Float = 0
         let dt: Float = 1.0 / 30.0
         var urls: [URL] = []
         let aspBase = SceneRenderer.aspectScale(projAspect: projAspect,
                                                 viewAspect: Float(width) / Float(max(1, height)),
-                                                fitMode: SceneRenderSettings.fitMode)
-        // 자식 GPU 시스템의 로컬 sim 은 더미 — 부모 sim 이 자식을 구동하므로 웜업/스텝에서 제외.
-        let rootIdxs = sims.indices.filter { particleSystems[$0].childOf == nil }
+                                                fitMode: captureFitMode ?? SceneRenderSettings.fitMode)
         // clearenabled=false: 캡처 시퀀스도 acc 를 프레임 간 누적(잔상 = 엔진 동작) — 단 첫 프레임은
         // 항상 클리어해 정의된 상태에서 시작(결정론 계약 — 누적 시작점이 미정의 내용이면 A/B 발산).
         var captureAccPrimed = false
-        for t in times.sorted() {
+        for (t, fileName) in framePlan {
             advanceCaptureCameraParallax(to: t, clock: &captureParallaxClock) { [self] sampleTime in
                 resolvedCameraEye2D(at: sampleTime)
             }
@@ -3022,9 +3098,15 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             // (라이브 draw 는 encodeDrawPlan 이 시스템별로 "평가 → 스텝" 순이라 이미 같은 순서다.
             //  캡처는 웜업이 프레임 앞에 통째로 있어 여기서 순서를 맞춰준다.) 평가 결과는
             //  particleVisible 로 넘겨 encodeDrawPlan 이 재평가하지 않게 한다(프레임당 1회 계약).
-            let capturedVisible = particleSystems.indices.map { particleScriptVisible($0, time: t) }
-            for i in rootIdxs { sims[i].emissionPaused = scriptParticleEmissionPaused[i] ?? false }
-            while simTime < t - 1e-4 { let s = min(dt, t - simTime); for i in rootIdxs { _ = sims[i].step(s) }; simTime += s }
+            evaluateParticleScripts(time: t)
+            // Rebuild after each frame's structural changes. A parent drives its own children.
+            let rootIdxs = particleSystems.indices.filter { particleSystems[$0].childOf == nil }
+            for i in rootIdxs { particleSystems[i].sim.emissionPaused = scriptParticleEmissionPaused[i] ?? false }
+            if !rootIdxs.isEmpty {
+                OffscreenCapture.advance(clock: &simTime, to: t, step: dt) { delta, _ in
+                    for i in rootIdxs { _ = particleSystems[i].sim.step(delta) }
+                }
+            } else { simTime = t }
             guard let cb = queue.makeCommandBuffer() else { continue }
             // 효과 패스(오디오 포함, currentSpectrum 사용) 적용한 표시 텍스처.
             refreshScriptedTexts(device: device, time: t)
@@ -3032,7 +3114,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             consumeSceneRuntimeCommands()
             let displayTextures = buildDisplayTextures(device: device, time: t, cb: cb)  // beginFramePool 포함
             let textTextures = buildTextDisplayTextures(device: device, time: t, cb: cb)  // F741(S-13)
-            // HDR tone-map and LDR bloom both need an immutable scene source distinct from readback.
+            // Finalization snapshots the target lazily if a script enables bloom during encodeDrawPlan.
             // F531(F-5): HDR 씬의 float acc 할당 실패 시 target(bgra8) 폴백은 포맷 불일치/자기샘플 — 프레임 스킵.
             let acc: MTLTexture
             if hdrActive {
@@ -3068,21 +3150,20 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
                                                 particleSnapshot: { [self] idx in
                                                     // F178(E1-③): 임의 깊이 — 루트까지 경로를 모아 로컬 sims 배열에서 조회.
                                                     if let (root, path) = particleDescendantPath(from: idx) {
-                                                        return sims[root].descendantDisplay(path: path)
+                                                        return particleSystems[root].sim.descendantDisplay(path: path)
                                                     }
-                                                    return sims[idx].step(0)
+                                                    return particleSystems[idx].sim.step(0)
                                                 },
-                                                particleVisible: { idx in
-                                                    idx < capturedVisible.count ? capturedVisible[idx] : true
-                                                },
+                                                particleVisible: { [self] in particleSystems[$0].visible3D },
                                                 aspectScale: &asp) else { cb.commit(); continue }
             finalEnc.endEncoding()
             pushLiveSceneLayers()  // F743(S-35): 라이브 draw 와 동일 — 캡처 프레임 간 스크립트 연속성
+            consumeSceneRuntimeCommands()
             guard finalizeScene(
                 source: acc,
                 destination: target,
                 commandBuffer: cb,
-                device: device) else {
+                device: device, time: t) else {
                 cb.commit()
                 continue
             }
@@ -3091,7 +3172,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             cb.commit()
             cb.waitUntilCompleted()
             guard cb.status == .completed else { continue }
-            let url = toDir.appendingPathComponent(OffscreenCapture.frameFileName(for: t, among: times))
+            let url = toDir.appendingPathComponent(fileName)
             if writeFramePNG(target, width: width, height: height, to: url) { urls.append(url) }
         }
         return urls
@@ -3103,13 +3184,21 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         sceneAudio?.pause()
         audioProvider?.stop()
         parallax.stop()
+        mediaPoller?.stop()
+        if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
+        clickLatch.cancel()
+        pointerButton = PointerButtonState()
         // F289/F290: 가림 draw-게이트가 이미 이 순간을 추적 중이었다면(명시 정지 전부터 가려져 있던
         // 경우) 그 시작 시각을 채택 — resume() 의 단일 보정이 가림+명시정지 전체 구간을 커버하게 해
         // 이중 보정(가림 게이트 보정 + resume 보정이 같은 구간을 겹쳐 세는 것)을 막는다.
         if scenePausedAt == nil { scenePausedAt = drawGateOccludedSince ?? CFAbsoluteTimeGetCurrent() }
         drawGateOccludedSince = nil   // 가림 게이트 추적은 명시 정지가 이어받음
-        mtkView?.isPaused = true
-        mtkView?.enableSetNeedsDisplay = true
+        if let view = mtkView {
+            MainActor.assumeIsolated {
+                view.isPaused = true
+                view.enableSetNeedsDisplay = true
+            }
+        }
     }
 
     @MainActor public func resume() {
@@ -3128,6 +3217,10 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
             mtkView?.needsDisplay = true
         }
         if hasAudio { audioProvider?.start() }
+        if mtkView != nil {
+            startClickMonitorIfNeeded()
+            if let mediaPoller { mediaPoller.start() } else { startMediaPollingIfNeeded() }
+        }
         // mount 의 두 기동 게이트 합집합과 동일 — 호버/cursorMove 전용 씬도 pause 가 멈춘 마우스 모니터 재기동.
         if parallaxEnabled || hasEffects || hasCursorMoveHook || !hoverTargets.isEmpty { startPointerMonitor() }
         sceneAudio?.resume()
@@ -3142,12 +3235,12 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
     /// 이미 항상 무음이라 음소거할 것이 없다.
     public func setPolicyMuted(_ muted: Bool) {
         policyMuted = muted
-        sceneAudio?.setMuted(muted)
+        sceneAudio?.setMuted(muted || audioOutputEnabled == false)
     }
 
     /// 오디오 축의 뺄셈 항. 헤드리스(캡처)에는 `sceneAudio` 자체가 없으므로 false 다.
     public var isPlayingAudio: Bool {
-        guard !policyMuted, scenePausedAt == nil, let sceneAudio else { return false }
+        guard !policyMuted, audioOutputEnabled != false, scenePausedAt == nil, let sceneAudio else { return false }
         return sceneAudio.hasAudibleOutput
     }
 
@@ -3174,11 +3267,17 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         automaticProjection = false
         initialPresentNotBefore = 0
         colorGradingLUT = nil; colorGradingPass = nil; postProcessIntermediate = nil
+        cameraPathTimeline = nil
         cameraFadeAlpha = 0; cameraFadeTint = .zero
         sceneMountGeneration &+= 1
+        isOffscreenMount = false
+        pointerButton = PointerButtonState()
         lastPresentedTexture = nil
+        cloneProjectID = nil
         runtimeSceneDocument = nil
         runtimePackage = nil
+        runtimeGeometry = RuntimeGeometry()
+        runtimeLayerSlots.removeAll()
         runtimeScriptCommandsApplied = 0
         runtimeTextureAnimations.removeAll()
         runtimeCommandWarnings.removeAll()
@@ -3206,8 +3305,10 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         animEventTargets = []
         hasCursorMoveHook = false
         audioProvider?.stop(); audioProvider = nil; hasAudio = false; hasEffects = false
-        mtkView?.removeFromSuperview()
-        mtkView = nil
+        if let view = mtkView {
+            MainActor.assumeIsolated { view.removeFromSuperview() }
+            mtkView = nil
+        }
         layers = []; particleSystems = []; hasParticles = false
         particle3DAdditive = nil; particle3DTranslucent = nil; particle3DClock = 0  // 3D 파티클 상태 리셋(마운트 재사용)
         particle3DFogAdditive = nil; particle3DFogTranslucent = nil   // M(④)
@@ -3243,6 +3344,7 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         eval3DOrder = []; draw3DOrder = []
         skinBuffersFrameMemo = nil   // 감사 V06: 스킨 버퍼 프레임 메모 해제(마운트 재사용 시 stale 본 버퍼 참조 방지)
         customSkinFrameMemo = nil    // H1: 커스텀 셰이더 CPU 프리스킨 메모도 같은 근거로 해제
+        coverage3D = Scene3DCoverage()
         meshPipelineOver = nil; meshPipelineAdditive = nil
         meshPipelineSkin = nil; meshPipelineSkinAdditive = nil
         // 종전 누락(V06/V07 과 같은 종류의 반복): 메시 파이프라인 6종 + 레이어 굴절 파이프라인.
@@ -3275,5 +3377,20 @@ public final class SceneRenderer: NSObject, @MainActor WallpaperRenderer, MTKVie
         premultipliedDisplayLayers.removeAll()   // DIRECTDRAW 체인 출력 플래그(프레임 상태) 해제
         pipeline = nil; layerAdditivePipeline = nil; layerPremultipliedPipeline = nil
         queue = nil; device = nil
+    }
+}
+
+extension SceneRenderer: ClonePlaybackSynchronizing {
+    @MainActor public func synchronizePlayback(with leader: WallpaperRenderer) {
+        guard let leader = leader as? SceneRenderer, leader !== self,
+              let cloneProjectID, leader.cloneProjectID == cloneProjectID,
+              scenePausedAt == nil, leader.scenePausedAt == nil,
+              drawGateOccludedSince == nil, leader.drawGateOccludedSince == nil,
+              mtkView != nil, leader.mtkView != nil else { return }
+        startTime = leader.startTime
+        for layer in layers where layer.video?.isLive == true {
+            let source = leader.layers.first { $0.uid == layer.uid }?.video
+            VideoRenderer.alignPlayback(layer.video?.player, with: source?.player)
+        }
     }
 }

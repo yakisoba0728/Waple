@@ -53,13 +53,16 @@ MIN_LENIENT_NEEDED = 31
 PINNED_ALWAYS = {"presets/water/preset.json"}                                   # 동봉 트리에 있다
 PINNED_IF_INSTALLED = {"defaultprojects/fantasticcar/materials/car/glass.json"}  # 설치본 projects/ 전용
 SNAPSHOT_PIPELINE = "Sources/WapleCompatCore/SnapshotPipeline.swift"
+SCENE_DOCUMENT = "Sources/WapleCore/SceneDocument.swift"
+RENDERER_3D = "Sources/WapleRender/SceneRenderer3D.swift"
 # 자산 리더는 이 진입점을 타야 한다. 파일 → 최소 호출 수.
-WIRED = {"Sources/WapleCore/SceneDocument.swift": 7,
+WIRED = {SCENE_DOCUMENT: 7,
          "Sources/WapleCore/ProjectJSONParser.swift": 1,
          "Sources/WapleCore/TexImage.swift": 1,
          "Sources/WapleCore/Model3D.swift": 1,
          "Sources/WapleRender/SceneRendererResources.swift": 3,
-         "Sources/WapleRender/SceneRenderer3D.swift": 2,
+         # 안개 설정은 선택된 문서에서 가져온다. 별도 scene.json 재파스는 아래 소비 경로 검사로 대체한다.
+         RENDERER_3D: 1,
          # [2026-08-21] **스캐너가 렌더러보다 엄격한 채로 이 게이트가 계속 초록이었다.**
          # `DeepScan` 의 리더 5곳(rawJSON · 머티리얼 2 · 파티클 2)이 맨 `JSONSerialization`
          # 이라, 렌더러는 여는 JSONC 자산(동봉+설치 63건, 그중 머티리얼
@@ -69,6 +72,15 @@ WIRED = {"Sources/WapleCore/SceneDocument.swift": 7,
          "Sources/WapleCompatCore/DeepScan.swift": 5,
          # 스냅샷의 언팩 코퍼스 열거는 공용 ProjectJSONParser.readObject를 경유한다.
          SNAPSHOT_PIPELINE: 1}
+
+
+def reader_count(rel: str, src: str) -> int:
+    # Optional.flatMap(AssetJSON.dictionary)도 실제 리더 호출이다.
+    src = re.sub(r"//[^\n]*", "", src)
+    if rel == SNAPSHOT_PIPELINE:
+        return len(re.findall(r"ProjectJSONParser\.readObject\s*\(", src))
+    return len(re.findall(r"AssetJSON\.(?:dictionary|object)\s*\("
+                          r"|\.flatMap\s*\(\s*AssetJSON\.(?:dictionary|object)\s*\)", src))
 
 
 def swift_characters(text: str):
@@ -133,6 +145,9 @@ def relaxed(text: str, *, swift_graphemes: bool = False) -> str:
 
 def selftest() -> None:
     """음성 대조 — 실패하면 본 검사를 아예 돌리지 않는다."""
+    if reader_count(SCENE_DOCUMENT, "x.flatMap(AssetJSON.dictionary)") != 1 or \
+            reader_count(SCENE_DOCUMENT, "// AssetJSON.dictionary(d)\nx.flatMap(other)") != 0:
+        raise SystemExit("selftest 실패: 관용 리더 호출 판별")
     cases = [
         ('{"a":1,//c\n"b":2}', {"a": 1, "b": 2}, "줄 주석"),
         ('{"a":[1,2,],}', {"a": [1, 2]}, "트레일링 콤마"),
@@ -231,12 +246,21 @@ def main() -> int:
     # ── B. 배선 확인 ──────────────────────────────────────────────────────
     for rel, least in sorted(WIRED.items()):
         src = (ROOT / rel).read_text(encoding="utf-8")
-        reader = (r"ProjectJSONParser\.readObject" if rel == SNAPSHOT_PIPELINE
-                  else r"AssetJSON\.(?:dictionary|object)")
-        n = len(re.findall(reader + r"\(", src))
+        n = reader_count(rel, src)
         if n < least:
             print(f"[lenient-json] {rel}: 관용 JSON 리더 호출 {n}건 — 최소 {least} 미만. "
                   f"관용 파서가 있어도 리더가 안 부르면 아무 일도 안 일어난다.", file=sys.stderr)
+            rc = 1
+
+        if rel == SCENE_DOCUMENT:
+            if not re.search(r"(?m)^\s*guard\s+var\s+scene\s*=\s*sourceJSON\(", src) or not re.search(
+                    r"(?m)^\s*out\.fogBindings\s*=\s*general\b", src):
+                print("[lenient-json] 선택된 씬의 관용 파스 또는 안개 설정 저장 경로 누락", file=sys.stderr)
+                rc = 1
+        if rel == RENDERER_3D and not re.search(
+                r"(?m)^\s*let\s+(\w+)\s*=\s*doc\.fogBindings\s+"
+                r"scene3DFog\s*=\s*Scene3DFog\.parse\(general:\s*\1\)", src):
+            print("[lenient-json] 3D 안개가 선택된 씬 문서의 설정을 사용하지 않는다", file=sys.stderr)
             rc = 1
 
     if rc == 0:

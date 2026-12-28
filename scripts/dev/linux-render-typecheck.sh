@@ -57,7 +57,7 @@
 # `ServiceManagement` 를 쓰는데 그 심이 없어 **어떤 리눅스 검증도 못 받고 있었다**.
 # 새 심 넷(`swiftui.swift`·`combine.swift`·`security.swift`·`servicemanagement.swift`)과
 # `appkit-app.swift`·`coregraphics.swift` 보강으로 **46/48 + 34/36** 을 덮는다.
-# 못 덮는 넷은 전부 **심으로 메울 수 없는 컴파일러/툴체인 제약**이다(`APP_EXCLUDED` 참조).
+# 현재 제외 사유는 `APP_EXCLUDED` 및 `APP_TEST_EXCLUDED` 목록과 --list 출력에서 확인한다.
 #
 # ⚠️ **SwiftUI 심은 다른 심들보다 훨씬 관대하다.** 결과 빌더와 수식어 반환 타입을 전부
 # `AnyView` 로 접기 때문에 "이 수식어를 이 뷰에 붙일 수 있는가" 는 검증되지 않는다.
@@ -112,44 +112,74 @@ COVERED=(
     HDRPostPass.swift
     LDRBloomPass.swift
     MediaPoller.swift
+    MediaPreparation.swift
     Mesh3DShaders.swift
+    NowPlayingProvider.swift
+    OffscreenCapture.swift
     OggVorbis/OggPageReader.swift
     OggVorbis/VorbisBitReader.swift
     OggVorbis/VorbisCodebook.swift
     OggVorbis/VorbisDecoder.swift
     OggVorbis/VorbisImdct.swift
     OggVorbis/VorbisTables.swift
-    NowPlayingProvider.swift
-    OffscreenCapture.swift
+    PagedTextureSource.swift
     ParallaxController.swift
+    ParticleRibbon.swift
     ParticleShaders.swift
+    PlaylistTransitionRenderer.swift
+    PlaylistTransitionShader.swift
+    PlaylistTransitionView.swift
     QuadShaders.swift
     RendererFactory.swift
+    Scene3DAnimationRuntime.swift
+    Scene3DCoverage.swift
+    Scene3DEnvironmentRuntime.swift
     Scene3DLighting.swift
     Scene3DMath.swift
+    Scene3DShaderUniforms.swift
     SceneAudioPlayer.swift
+    SceneColorGradingPass.swift
+    SceneColorGradingSettings.swift
+    SceneCompositeTargets.swift
+    SceneCurrentImage.swift
     SceneLivePresentationFix.swift
+    ScenePagedTextures.swift
+    SceneProjection.swift
+    ScenePuppetRuntime.swift
     SceneRenderSettings.swift
     SceneRenderer.swift
     SceneRenderer3D.swift
     SceneRendererFinalizer.swift
     SceneRendererFrameEncoder.swift
     SceneRendererResources.swift
+    SceneRendererRuntimeCommands.swift
+    SceneRendererTextTiles.swift
+    SceneRuntimeGeometry.swift
+    SceneScriptRuntime.swift
+    SceneShaderUniforms.swift
     SceneVideoLayer.swift
+    StillImageRenderer.swift
     SystemAudioSpectrumProvider.swift
     TexDecoder.swift
+    TextDistanceField.swift
     TextRasterizer.swift
     TextScriptEngine.swift
+    TextShaders.swift
+    TextStyle.swift
+    TextTileGeometry.swift
     UserPropertyStore.swift
     VideoFallbackHTML.swift
     VideoRenderer.swift
     VideoSettings.swift
     VideoTextureExtractor.swift
+    VideoVolumeRamp.swift
     VolumetricLightPass.swift
     WallpaperBridgeJS.swift
+    WallpaperFrameCapturing.swift
     WallpaperRenderer.swift
     WallpaperSchemeHandler.swift
     WallpaperWindowLevel.swift
+    WallpaperWorkerJS.swift
     WebHardPauseJS.swift
     WebInputProxyView.swift
     WebRenderer.swift
@@ -164,16 +194,18 @@ EXCLUDED=(
 )
 
 # ── `--app` 제외 ────────────────────────────────────────────────────────────
-# `Sources/Waple/**`(48) 와 `Tests/WapleAppTests/**`(36)는 **제외 목록 방식**이다(커버 목록이
+# `Sources/Waple/**` 와 `Tests/WapleAppTests/**`는 **제외 목록 방식**이다(커버 목록이
 # 아니라). 새 파일이 조용히 새는 방향이 반대이기 때문이다 — 새 파일은 자동으로 커버되고,
 # 여기 적힌 것만 빠진다. 대신 **목록의 파일이 트리에 없으면 실패**시켜 스테일 제외를 막는다.
 #
-# 네 파일 전부 **심으로 메울 수 없는** 사유다(자세한 진단은 `docs/dev/linux-typecheck.md`).
+# 제외 사유와 macOS 검증 경로는 `docs/dev/linux-typecheck.md`에 있다.
 APP_EXCLUDED=(
     "AppDelegate.swift:@objc/#selector 24곳. 리눅스는 objc-interop 이 꺼져 있어 오류이고, 켜면 (1) 리눅스 NSObject 가 interop 없이 빌드돼 어떤 클래스 타입도 ObjC 표현 불가라 :1381 @objc func applyRecent(_ sender: NSMenuItem) 이 막히고 (2) 모든 inout→포인터 변환이 broken standard library 로 깨진다"
     "main.swift:#selector(NSText.cut(_:)) 4곳 + AppDelegate 참조. 위와 같은 사유"
 )
 APP_TEST_EXCLUDED=(
+    "DesktopStillTests.swift:실제 AppDelegate의 정적 캡처와 화면 배정을 검사하므로 ObjC interop이 필요하다"
+    "DesktopPlaybackTests.swift:실제 AppDelegate 재생 경로를 쓰므로 ObjC interop이 필요한 macOS에서 실행한다"
     "AppUIV06RegressionTests.swift:AppDelegate.swift:11 의 ScreenCountBaseline 을 쓴다 — 그 파일이 커버 밖이라 따라 나간다"
     "WorkshopPagingTests.swift:@MainActor 테스트 클래스가 override func tearDown() 에서 격리 상태를 만진다. 리눅스 swift-corelibs-xctest 의 tearDown 은 스위프트 메서드라 오버라이드가 nonisolated 로 고정된다(애플 XCTest 는 ObjC 메서드라 클래스의 @MainActor 가 살아 있다). 툴체인 쪽이라 심으로 못 고친다"
 )

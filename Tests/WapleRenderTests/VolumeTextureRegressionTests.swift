@@ -17,6 +17,35 @@ final class VolumeTextureRegressionTests: XCTestCase {
         XCTAssertFalse(renderer.hasMissingRequiredSharedAssets)
     }
 
+    func testPackageLUTListAndMixAmountReuseTheSameVolumeUntilDisabled() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal") }
+        let renderer = SceneRenderer()
+        XCTAssertTrue(renderer.availableColorGradingLUTNames.isEmpty)
+        renderer.device = device
+        let volume = volumeData()
+        renderer.runtimePackage = .assemble([
+            ("materials/lut/preset.tex", volume), ("Materials/LUT/Vivid.TEX", volume),
+            ("materials/lut/preset.tex", volume), ("materials/lut/archive/other.tex", volume),
+            ("materials/lut/info.txt", Data()), ("materials/lut/../private.tex", Data()),
+            ("materials/unrelated.tex", volume)
+        ])
+        XCTAssertEqual(Set(renderer.availableColorGradingLUTNames), ["preset", "Vivid"])
+        XCTAssertEqual(renderer.availableColorGradingLUTNames.count, 2)
+        renderer.applyColorGradingSettings(.init(lutName: "preset", lutAmount: 0.2))
+        let original = try XCTUnwrap(renderer.colorGradingLUT)
+        renderer.applyColorGradingSettings(.init(contrast: 1.1, lutName: "preset", lutAmount: 0.8))
+        XCTAssertTrue(renderer.colorGradingLUT === original)
+        XCTAssertEqual(renderer.colorGradingSettings.lutAmount, 0.8)
+        XCTAssertEqual(renderer.colorGradingSettings.contrast, 1.1)
+        renderer.applyColorGradingSettings(.init(lutName: "Vivid", lutAmount: 1))
+        XCTAssertNotNil(renderer.colorGradingLUT)
+        XCTAssertFalse(renderer.colorGradingLUT === original)
+        renderer.applyColorGradingSettings(.init(lutName: "Vivid", lutAmount: 0))
+        XCTAssertNil(renderer.colorGradingLUT)
+        renderer.teardown()
+        XCTAssertTrue(renderer.availableColorGradingLUTNames.isEmpty)
+    }
+
     private func volumeData(encodedHeight: Int = 4) -> Data {
         var pixels: [UInt8] = []
         for z in 0..<2 { for y in 0..<2 { for x in 0..<2 {

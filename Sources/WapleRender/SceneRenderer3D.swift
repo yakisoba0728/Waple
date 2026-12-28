@@ -27,7 +27,7 @@ extension SceneRenderer {
         let roughness: Float
         let metallic: Float
         let specularTint: SIMD3<Float>
-        let alphaCutoff: Float       // alphatocoverage → 0.5 (컷아웃 discard 근사), 그 외 0
+        let alphaCutoff: Float       // alphatocoverage의 중심값은 0.5, 그 외 0
         let shadowEligible: Bool     // opaque/alphatocoverage만 P4 caster 대상
         let unlit: Bool              // combos.LIGHTING==0 → 풀브라이트 albedo(라이팅 스킵, mode.w=0)
         let cullBack: Bool           // cullmode "normal" → 백페이스 컬, "nocull" → 양면
@@ -82,6 +82,7 @@ extension SceneRenderer {
         var materialParams: [MaterialParam] = []
         var engineParams: [ShaderEngineParam] = []
         var vertexTextureSlots: [Int] = []
+        var reflectionSlots: [Int] = []
         var usesSourceVertices = false
     }
     /// MSL `MeshU`와 레이아웃 일치(3×float4x4 + 5×float4 = 272B).
@@ -181,6 +182,7 @@ extension SceneRenderer {
         let animRate: Float
         let boneRing: DynamicVertexBuffer?   // 3슬롯 링: skin=world×bindWorld⁻¹, 프레임마다 다음 슬롯에 적재(경합 회피)
         let castShadow: Bool
+        var reflected = false
         var animationState: ModelAnimationState? = nil
     }
 
@@ -189,10 +191,11 @@ extension SceneRenderer {
         final class TextState {
             let definition: SceneTextLayer
             let fontData: Data?
-            let controllerIndex: Int?
+            var controllerIndex: Int?
             var content: String
             var color: SIMD3<Float>
             var hasContent: Bool
+            var distanceRange: Float = 0
             init(definition: SceneTextLayer, fontData: Data?, controllerIndex: Int?,
                  content: String, color: SIMD3<Float>, hasContent: Bool) {
                 self.definition = definition; self.fontData = fontData; self.controllerIndex = controllerIndex
@@ -212,7 +215,8 @@ extension SceneRenderer {
         var interactionSize: SIMD2<Float>
         var parent: Int?
         let order: Int
-        let additive: Bool               // 머티리얼 blending=additive → 가산 파이프라인(플레어/글로우)
+        var alphaCutoff: Float = 0
+        let additive: Bool                       // 머티리얼 blending=additive → 가산 파이프라인(플레어/글로우)
         let isSolid: Bool                 // 포인터 광선 순회 bit13 — false면 표시돼도 히트 대상 아님
         let depthTest: Bool
         let depthWrite: Bool
@@ -394,13 +398,121 @@ extension SceneRenderer {
         return gpuMesh
     }
 
-    /// F662: 패키지 scene.json 의 general 딕셔너리에서 scene fog 를 읽는다(SceneDocument 미파스 필드).
-    /// scene.json 부재/파스 실패/general 부재 시 fog 비활성(기본값) — 어떤 입력에도 throw 없음.
-    static func parseScene3DFog(package: ScenePackage) -> Scene3DFog {
-        guard let data = package.data(for: "scene.json"),
-              let json = AssetJSON.dictionary(data),
-              let general = json["general"] as? [String: Any] else { return Scene3DFog() }
-        return Scene3DFog.parse(general: general)
+    func makeImageBillboard(_ layer: SceneLayer, slot bbLayerIndex: Int, package: ScenePackage,
+                            device: MTLDevice, compositeImageTextures: [Int: String]) -> Billboard3D? {
+        // 빌보드 텍스처도 2D 와 동일 공유 경로(makeImageTexture): BC 는 네이티브 업로드, 그 외 CPU 폴백.
+        let mtl: MTLTexture, texW: Int, texH: Int
+        if layer.textureEntryName.isEmpty {
+            guard let t = makeTexture(Data([255, 255, 255, 255]), 1, 1, device) else { return nil }
+            mtl = t; texW = 1; texH = 1
+        } else {
+            guard let up: (texture: MTLTexture, width: Int, height: Int) = resolveRequiredAsset(
+                [layer.textureEntryName],
+                package: package,
+                decode: { data in
+                    guard let tex = TexImage.parse(data) else { return nil }
+                    return makeImageTexture(tex: tex, data: data, device: device)
+                }
+            ) else {
+                return nil
+            }
+            mtl = up.texture; texW = up.width; texH = up.height
+        }
+        let effW = layer.isFrameBuffer ? Int(max(1, projW)) : texW
+        let effH = layer.isFrameBuffer ? Int(max(1, projH)) : texH
+        // Shared builder owns effect visibility, IEffect material writes and diagnostic skip gates.
+        let effects = buildEffectChain(layer.effects, package: package, device: device,
+                                       texW: effW, texH: effH,
+                                       compositeImageTextures: compositeImageTextures,
+                                       baseNoInterp: resolveTextureNoInterpolation(layer.textureEntryName, package: package))
+        if !effects.isEmpty { hasEffects = true }
+        let tint = SIMD4<Float>(layer.color.x * layer.brightness, layer.color.y * layer.brightness,
+                                layer.color.z * layer.brightness, layer.alpha)
+        // [2026-08-25] 이미지 빌보드만 정본 규약 밖에 있었다.
+        //
+        // 같은 파일의 메시 경로(:801)는 `if blend == "translucent" || additive { depthWrite = false }`
+        // 를 이미 구현하고, 텍스트 빌보드(:576)는 아예 `depthWrite: false` 하드코딩이다. 이미지
+        // 빌보드 하나만 저작 `depthwrite` 를 그대로 실어 왔다.
+        //
+        // 근거는 메시 경로와 **같은 정본 두 항목**이다 —
+        // `renderState.authoring.blendingVsDepthwrite`(확정) + `renderState.depthStencil.table`
+        // (확정, wallpaper64.exe FUN_140099050 mov-imm 재추출). D3D11 depth-stencil select 는
+        // "(머티리얼 depthtest 비트) | (blending 이 translucent/additive 면 1)" 뿐이고,
+        // translucent/additive 슬롯(1)은 **항상 DepthWriteMask=ZERO** 다. 즉 저작 depthwrite 는
+        // 슬롯 선택에 등장하지 않는다.
+        //
+        // 증상: `alphaCutoff` 슬롯이 0 이라 완전 투명 텍셀도 뎁스를 채운다 — 반투명 쿼드의
+        // 전면이 뒤 콘텐츠를 **사각형으로 도려낸다**(텍스트 빌보드에서 3509243656 id=2054 로
+        // 실측된 것과 같은 기전이고, 이미지 레이어라고 다를 이유가 없다).
+        //
+        // 코퍼스 전수에 `translucent|enabled` 254건 · `additive|enabled` 4건이 실존하는
+        // 저작 형태다(전부가 3D 카메라 씬은 아니므로 실제 발현 수는 그보다 적다).
+        let bbDepthWrite = (layer.blendMode == "translucent" || layer.blendMode == "additive")
+            ? false : layer.depthWrite
+        let bb = Billboard3D(texture: mtl, size: SIMD2(layer.size.x, layer.size.y),
+                             parent: layer.parent, order: layer.order,
+                             additive: layer.blendMode == "additive",
+                             isSolid: layer.isSolid,
+                             depthTest: layer.depthTest, depthWrite: bbDepthWrite,
+                             effects: effects, texWidth: effW, texHeight: effH,
+                             isFrameBuffer: layer.isFrameBuffer,
+                             origin: SIMD3(layer.origin.x, layer.origin.y, layer.originZ),
+                             scale: SIMD2(layer.scale.x, layer.scale.y), angleZ: layer.angleZ,
+                             tint: tint,
+                             visible: layer.initialVisible,
+                             lighting: layer.lighting,
+                             roughness: layer.roughness,
+                             metallic: layer.metallic,
+                             specularTint: SIMD3(layer.specularTint.x, layer.specularTint.y, layer.specularTint.z),
+                             layerIndex: bbLayerIndex, id: layer.id)
+        bb.alphaCutoff = layer.blendMode == "alphatocoverage" ? 0.5 : 0
+        bb.propertyAnimations = layer.animations
+        bb.foggy = layer.foggy
+        attachScripts(bb, sources: layer.propertyScripts,
+                      layerName: layer.name.isEmpty ? nil : layer.name,
+                      currentLayerIndex: bbLayerIndex,
+                      scriptProps: layer.propertyScriptProps)
+        return bb
+    }
+
+    func makeTextBillboard(_ t: SceneTextLayer, slot: Int, controllerIndex: Int?,
+                           package: ScenePackage, device: MTLDevice,
+                           compositeImageTextures: [Int: String]) -> Billboard3D? {
+        let content = controllerIndex.map { text3DControllers[$0].last } ?? t.text
+        let fontData = quietAssetData(t.font, package: package)
+        let color = SIMD3(t.color.x, t.color.y, t.color.z)
+        let raster = Self.rasterize3DText(t, content: content, color: color, fontData: fontData)
+        let width = raster?.width ?? 1, height = raster?.height ?? 1
+        guard let mtl = makeTexture(raster?.distanceField?.rgba ?? raster?.rgba ?? Data([0, 0, 0, 0]), width, height, device) else {
+            return nil
+        }
+        // W-①: depthWrite 는 항상 false — 텍스트 쿼드는 알파 배경이 대부분(글리프만 불투명)인데 depthWrite
+        // true 면 사각형 전체가 뎁스를 채워 그 뒤에 그려질 콘텐츠(장면 순서상 더 늦은 order)를 사각형
+        // 형태로 가려버린다(실측: 3509243656 id=2054 — 투명 배경 영역이 불투명 검은 사각형으로 보임).
+        // depthTest 는 유지(다른 메시/빌보드에 정상적으로 가려지는 건 맞는 동작).
+        let rasterSize = raster.map { Self.text3DInkSize(hitSize: $0.hitSize, definition: t) } ?? .zero
+        let textEffects = buildEffectChain(t.effects, package: package, device: device,
+                                           texW: width, texH: height,
+                                           compositeImageTextures: compositeImageTextures)
+        let bb = Billboard3D(texture: mtl, size: rasterSize, interactionSize: raster?.hitSize ?? .zero,
+                             parent: t.parent, order: t.order, additive: false, isSolid: t.isSolid,
+                             depthTest: t.depthTest, depthWrite: false,
+                             effects: textEffects, texWidth: width, texHeight: height, isFrameBuffer: false,
+                             origin: SIMD3(t.origin.x, t.origin.y, t.originZ), scale: SIMD2(t.scale.x, t.scale.y),
+                             angleZ: t.angleZ, tint: SIMD4(t.color.x, t.color.y, t.color.z, t.alpha),
+                             visible: t.initialVisible, lighting: false, roughness: 1, metallic: 0,
+                             specularTint: SIMD3(1, 1, 1), layerIndex: slot, id: t.id)
+        bb.foggy = t.foggy
+        bb.textState = Billboard3D.TextState(definition: t, fontData: fontData,
+                                            controllerIndex: controllerIndex, content: content,
+                                            color: color, hasContent: raster != nil)
+        bb.textState?.distanceRange = raster?.distanceField?.range ?? 0
+        attachScripts(bb, sources: t.propertyScripts,
+                      layerName: t.name.isEmpty ? nil : t.name,
+                      currentLayerIndex: slot,
+                      scriptProps: t.propertyScriptProps)
+        if !textEffects.isEmpty { hasEffects = true }
+        return bb
     }
 
     /// .mdl 로드 → 서브메시별 버퍼/텍스처 → MeshRenderable, 2D 이미지 레이어 → Billboard3D,
@@ -418,13 +530,11 @@ extension SceneRenderer {
         scene3DLightConfig = doc.lightConfig
         scene3DAmbient = SIMD3(doc.ambientColor.x, doc.ambientColor.y, doc.ambientColor.z)
         scene3DSkylight = SIMD3(doc.skylightColor.x, doc.skylightColor.y, doc.skylightColor.z)
-        // F662(S-45): scene fog(general.fogdistance*/fogheight*) — SceneDocument 미파스 필드라
-        // 패키지 scene.json 을 여기서 직독(Scene3DFog.parse). 읽기 실패/필드 부재 시 .disabled(fog 없음).
-        let general = package.data(for: "scene.json").flatMap(AssetJSON.dictionary)?["general"] as? [String: Any] ?? [:]
-        let resolvedGeneral = SceneDocument.resolvingUserBindings(general, userProps: scene3DUserValues) as? [String: Any] ?? general
+        // F662. The parser already selected the entry and applied project/user/preset bindings.
+        let resolvedGeneral = doc.fogBindings
         scene3DFog = Scene3DFog.parse(general: resolvedGeneral)
-        scene3DEnvironment = Scene3DEnvironmentRuntime(general: resolvedGeneral) { source in
-            self.makeScriptEngine(source, owner: .scene)
+        scene3DEnvironment = Scene3DEnvironmentRuntime(general: resolvedGeneral) { source, properties in
+            self.makeScriptEngine(source, scriptPropsJSON: properties, owner: .scene)
         }
         meshPipelineOver = mesh3DPipeline(lib: lib, vertex: "mv_main", additive: false, device: device)
         meshPipelineAdditive = mesh3DPipeline(lib: lib, vertex: "mv_main", additive: true, device: device)
@@ -535,6 +645,7 @@ extension SceneRenderer {
                                                   model: keepModel, animIndex: animIndex,
                                                   animRate: obj.animation?.rate ?? 1, boneRing: boneRing,
                                                   castShadow: obj.castShadow)
+            renderable.reflected = obj.reflected
             if !model.bones.isEmpty { renderable.animationState = make3DAnimationState(model: model, object: obj) }
             meshRenderables.append(renderable)
             loaded += 1
@@ -549,78 +660,11 @@ extension SceneRenderer {
         // 노드/메시 스크립트는 2D 대응물이 없어 종전대로.
         let orthoHybrid = doc.camera3D == nil && !doc.objects3D.isEmpty
         for (bbLayerIndex, layer) in doc.layers.enumerated() where !orthoHybrid {   // bbLayerIndex = JS layers 인덱스(F811)
-            // 빌보드 텍스처도 2D 와 동일 공유 경로(makeImageTexture): BC 는 네이티브 업로드, 그 외 CPU 폴백.
-            let mtl: MTLTexture, texW: Int, texH: Int
-            if layer.textureEntryName.isEmpty {
-                guard let t = makeTexture(Data([255, 255, 255, 255]), 1, 1, device) else { bbSkipped += 1; continue }
-                mtl = t; texW = 1; texH = 1
-            } else {
-                guard let up: (texture: MTLTexture, width: Int, height: Int) = resolveRequiredAsset(
-                    [layer.textureEntryName],
-                    package: package,
-                    decode: { data in
-                        guard let tex = TexImage.parse(data) else { return nil }
-                        return makeImageTexture(tex: tex, data: data, device: device)
-                    }
-                ) else {
-                    bbSkipped += 1
-                    continue
-                }
-                mtl = up.texture; texW = up.width; texH = up.height
+            guard let bb = makeImageBillboard(layer, slot: bbLayerIndex, package: package, device: device,
+                                              compositeImageTextures: compositeImageTextures) else {
+                bbSkipped += 1
+                continue
             }
-            let effW = layer.isFrameBuffer ? Int(max(1, projW)) : texW
-            let effH = layer.isFrameBuffer ? Int(max(1, projH)) : texH
-            // Shared builder owns effect visibility, IEffect material writes and diagnostic skip gates.
-            let effects = buildEffectChain(layer.effects, package: package, device: device,
-                                           texW: effW, texH: effH,
-                                           compositeImageTextures: compositeImageTextures,
-                                           baseNoInterp: resolveTextureNoInterpolation(layer.textureEntryName, package: package))
-            if !effects.isEmpty { hasEffects = true }
-            let tint = SIMD4<Float>(layer.color.x * layer.brightness, layer.color.y * layer.brightness,
-                                    layer.color.z * layer.brightness, layer.alpha)
-            // [2026-08-25] 이미지 빌보드만 정본 규약 밖에 있었다.
-            //
-            // 같은 파일의 메시 경로(:801)는 `if blend == "translucent" || additive { depthWrite = false }`
-            // 를 이미 구현하고, 텍스트 빌보드(:576)는 아예 `depthWrite: false` 하드코딩이다. 이미지
-            // 빌보드 하나만 저작 `depthwrite` 를 그대로 실어 왔다.
-            //
-            // 근거는 메시 경로와 **같은 정본 두 항목**이다 —
-            // `renderState.authoring.blendingVsDepthwrite`(확정) + `renderState.depthStencil.table`
-            // (확정, wallpaper64.exe FUN_140099050 mov-imm 재추출). D3D11 depth-stencil select 는
-            // "(머티리얼 depthtest 비트) | (blending 이 translucent/additive 면 1)" 뿐이고,
-            // translucent/additive 슬롯(1)은 **항상 DepthWriteMask=ZERO** 다. 즉 저작 depthwrite 는
-            // 슬롯 선택에 등장하지 않는다.
-            //
-            // 증상: `alphaCutoff` 슬롯이 0 이라 완전 투명 텍셀도 뎁스를 채운다 — 반투명 쿼드의
-            // 전면이 뒤 콘텐츠를 **사각형으로 도려낸다**(텍스트 빌보드에서 3509243656 id=2054 로
-            // 실측된 것과 같은 기전이고, 이미지 레이어라고 다를 이유가 없다).
-            //
-            // 코퍼스 전수에 `translucent|enabled` 254건 · `additive|enabled` 4건이 실존하는
-            // 저작 형태다(전부가 3D 카메라 씬은 아니므로 실제 발현 수는 그보다 적다).
-            let bbDepthWrite = (layer.blendMode == "translucent" || layer.blendMode == "additive")
-                ? false : layer.depthWrite
-            let bb = Billboard3D(texture: mtl, size: SIMD2(layer.size.x, layer.size.y),
-                                 parent: layer.parent, order: layer.order,
-                                 additive: layer.blendMode == "additive",
-                                 isSolid: layer.isSolid,
-                                 depthTest: layer.depthTest, depthWrite: bbDepthWrite,
-                                 effects: effects, texWidth: effW, texHeight: effH,
-                                 isFrameBuffer: layer.isFrameBuffer,
-                                 origin: SIMD3(layer.origin.x, layer.origin.y, layer.originZ),
-                                 scale: SIMD2(layer.scale.x, layer.scale.y), angleZ: layer.angleZ,
-                                 tint: tint,
-                                 visible: layer.initialVisible,
-                                 lighting: layer.lighting,
-                                 roughness: layer.roughness,
-                                 metallic: layer.metallic,
-                                 specularTint: SIMD3(layer.specularTint.x, layer.specularTint.y, layer.specularTint.z),
-                                 layerIndex: bbLayerIndex, id: layer.id)
-            bb.propertyAnimations = layer.animations
-            bb.foggy = layer.foggy
-            attachScripts(bb, sources: layer.propertyScripts,
-                          layerName: layer.name.isEmpty ? nil : layer.name,
-                          currentLayerIndex: bbLayerIndex,
-                          scriptProps: layer.propertyScriptProps)
             billboards.append(bb)
             billboardDefs.append(layer)   // 록스텝(이벤트 마커 결속 — buildAnimationEventTargets)
             bbLoaded += 1
@@ -662,7 +706,9 @@ extension SceneRenderer {
         // 확정한다 — 아래 텍스트 빌보드 블록은 이 결과를 "읽기만" 하고 evaluate() 를 다시 부르지 않는다
         // (재호출 시 누적형 스크립트(value.x+=...)가 이중 적분되어 씬 다른 오브젝트의 shared 분기가
         // 어긋난다 — 실측: 3509243656 에서 이중평가 시 무관 레이어가 조기 가시화되는 회귀 확인·기각).
-        evaluate3DScripts(time: 0)
+        // Structural commands need the complete authored draw plan, including text and particles.
+        // They are drained at the first draw, before encoding, just as for an orthographic scene.
+        evaluate3DScripts(time: 0, consumeCommands: false)
 
         // ── 3D 씬 텍스트. W-①: 규약 확정 — 코퍼스 실측(3509243656 등)에서 3D 텍스트 오브젝트의
         // origin/scale 은 Vec3(소수 단위, 카메라 eye/center·동일 씬 image 빌보드 origin 과 동일 스케일)로,
@@ -676,39 +722,12 @@ extension SceneRenderer {
         // cached result, so text/layout/color changes never execute a stateful script a second time.
         var textBBLoaded = 0, textBBSkipped = 0
         for (uid, t) in doc.texts.enumerated() where !orthoHybrid {
-            let content = controllerOf[uid].map { text3DControllers[$0].last } ?? t.text
-            let fontData = quietAssetData(t.font, package: package)
-            let color = SIMD3(t.color.x, t.color.y, t.color.z)
-            let raster = Self.rasterize3DText(t, content: content, color: color, fontData: fontData)
-            let width = raster?.width ?? 1, height = raster?.height ?? 1
-            guard let mtl = makeTexture(raster?.rgba ?? Data([0, 0, 0, 0]), width, height, device) else {
-                textBBSkipped += 1; continue
+            guard let bb = makeTextBillboard(t, slot: doc.layers.count + uid, controllerIndex: controllerOf[uid],
+                                             package: package, device: device,
+                                             compositeImageTextures: compositeImageTextures) else {
+                textBBSkipped += 1
+                continue
             }
-            // W-①: depthWrite 는 항상 false — 텍스트 쿼드는 알파 배경이 대부분(글리프만 불투명)인데 depthWrite
-            // true 면 사각형 전체가 뎁스를 채워 그 뒤에 그려질 콘텐츠(장면 순서상 더 늦은 order)를 사각형
-            // 형태로 가려버린다(실측: 3509243656 id=2054 — 투명 배경 영역이 불투명 검은 사각형으로 보임).
-            // depthTest 는 유지(다른 메시/빌보드에 정상적으로 가려지는 건 맞는 동작).
-            let rasterSize = raster.map { Self.text3DInkSize(hitSize: $0.hitSize, definition: t) } ?? .zero
-            let textEffects = buildEffectChain(t.effects, package: package, device: device,
-                                               texW: width, texH: height,
-                                               compositeImageTextures: compositeImageTextures)
-            let bb = Billboard3D(texture: mtl, size: rasterSize, interactionSize: raster?.hitSize ?? .zero,
-                                 parent: t.parent, order: t.order, additive: false, isSolid: t.isSolid,
-                                 depthTest: t.depthTest, depthWrite: false,
-                                 effects: textEffects, texWidth: width, texHeight: height, isFrameBuffer: false,
-                                 origin: SIMD3(t.origin.x, t.origin.y, t.originZ), scale: SIMD2(t.scale.x, t.scale.y),
-                                 angleZ: t.angleZ, tint: SIMD4(t.color.x, t.color.y, t.color.z, t.alpha),
-                                 visible: t.initialVisible, lighting: false, roughness: 1, metallic: 0,
-                                 specularTint: SIMD3(1, 1, 1), layerIndex: doc.layers.count + uid, id: t.id)
-            bb.foggy = t.foggy
-            bb.textState = Billboard3D.TextState(definition: t, fontData: fontData,
-                                                controllerIndex: controllerOf[uid], content: content,
-                                                color: color, hasContent: raster != nil)
-            attachScripts(bb, sources: t.propertyScripts,
-                          layerName: t.name.isEmpty ? nil : t.name,
-                          currentLayerIndex: doc.layers.count + uid,
-                          scriptProps: t.propertyScriptProps)
-            if !textEffects.isEmpty { hasEffects = true }
             billboards.append(bb)
             // billboardDefs 는 의도적으로 미추가(SceneLayer internal init — 타 모듈 WapleRender 에서 생성 불가,
             // text 오브젝트엔 대응 SceneLayer 도 없음). SceneRenderer.swift:443 의 이벤트 마커 결속 루프가
@@ -807,7 +826,8 @@ extension SceneRenderer {
                 publish3DTextDescriptor(bb, content: content, color: color)
                 continue
             }
-            guard let texture = makeTexture(raster.rgba, raster.width, raster.height, device) else { continue }
+            guard let texture = makeTexture(raster.distanceField?.rgba ?? raster.rgba, raster.width, raster.height, device) else { continue }
+            state.distanceRange = raster.distanceField?.range ?? 0
             bb.texture = texture; bb.size = Self.text3DInkSize(hitSize: raster.hitSize, definition: state.definition)
             bb.interactionSize = raster.hitSize
             bb.texWidth = raster.width; bb.texHeight = raster.height
@@ -845,8 +865,12 @@ extension SceneRenderer {
     /// text 컨트롤러(shared 생산/소비) → eval3DOrder(노드/빌보드 트랜스폼) 순서로 1회 평가. build3D 말미의
     /// 프라이밍 호출과 encode3D 의 매 프레임 호출이 이 구현을 공유한다(F309 — 두 호출부가 갈라지면 프라이밍이
     /// 실호출과 다른 걸 평가해 무의미해진다).
-    func evaluate3DScripts(time: Float) {
+    func evaluate3DScripts(time: Float, consumeCommands: Bool = true) {
         publish3DRuntimeSnapshots()
+        if is3D, !particleSystems.isEmpty {
+            publishSceneRuntimeSnapshots(time: time)
+            evaluateParticleScripts(time: time)
+        }
         for i in text3DControllers.indices {
             text3DControllers[i].engine.setRuntime(Double(time))
             if let s = text3DControllers[i].engine.evaluate(current: text3DControllers[i].last) {
@@ -875,19 +899,41 @@ extension SceneRenderer {
         for renderable in meshRenderables { renderable.animationState?.evaluate(time: time) }
         for light in scene3DLightRuntimes { scene3DLights[light.index] = light.evaluate(time: time) }
         if let environment = scene3DEnvironment { scene3DFog = environment.evaluate(time: time) }
-        consumeSceneRuntimeCommands()
+        if consumeCommands {
+            consumeSceneRuntimeCommands()
+            for bb in billboards where runtimeLayerSlots.contains(bb.layerIndex) {
+                applyRuntimeTransform(to: bb)
+            }
+        }
         if let device { refresh3DTextTextures(device: device) }
         publish3DRuntimeSnapshots()
     }
 
     /// 카메라 프로퍼티 스크립트를 정확히 한 번 평가하고 exact world-space shake까지 얹는다.
     /// node/text shared script는 `prepareCamera3DFrame`이 먼저 평가하며, encode3D는 이 결과만 소비한다.
+    private func applyRuntimeTransform(to bb: Billboard3D) {
+        guard let state = readBackScriptLayerState(index: bb.layerIndex) else { return }
+        func driven(_ key: String) -> Bool {
+            bb.propertyAnimations[key] != nil || bb.scripts.contains { $0.key == key && $0.engine.hasUpdate }
+        }
+        if !driven("origin"), let position = state.origin { bb.origin = position }
+        if !driven("scale"), let scale = state.scale { bb.scale = SIMD2(scale.x, scale.y) }
+        if !driven("angles"), let angles = state.angles { bb.angleZ = angles.z }
+        if !driven("visible"), let visible = state.visible { bb.visible = visible }
+        if !driven("alpha"), let alpha = state.alpha { bb.tint.w = alpha }
+    }
+
     func resolveCamera3DFrame(at time: Float) -> ResolvedCamera3DFrame? {
         guard let cam = camera3D else { return nil }
         var eye = SIMD3<Float>(cam.eye.x, cam.eye.y, cam.eye.z)
         var center = SIMD3<Float>(cam.center.x, cam.center.y, cam.center.z)
         var up = SIMD3<Float>(cam.up.x, cam.up.y, cam.up.z)
         var fov = cam.fov
+        if let pose = cameraPathTimeline?.pose(at: time) {
+            eye = SIMD3(pose.eye.x, pose.eye.y, pose.eye.z)
+            center = SIMD3(pose.center.x, pose.center.y, pose.center.z)
+            up = SIMD3(pose.up.x, pose.up.y, pose.up.z)
+        }
 
         for script in cameraScripts {
             script.engine.setRuntime(Double(time))
@@ -1095,7 +1141,7 @@ extension SceneRenderer {
             cullBack = (p0["cullmode"] as? String) != "nocull"
             let blend = (p0["blending"] as? String) ?? "normal"
             additive = blend == "additive"
-            if blend == "alphatocoverage" { alphaCutoff = 0.5 }  // MSAA 없는 컷아웃 근사(discard)
+            if blend == "alphatocoverage" { alphaCutoff = 0.5 }  // generic4.frag의 커버리지 중심값
             shadowEligible = blend == "normal" || blend == "alphatocoverage"
             depthTest = (p0["depthtest"] as? String) != "disabled"
             depthWrite = (p0["depthwrite"] as? String) != "disabled"
@@ -1189,8 +1235,8 @@ extension SceneRenderer {
             if let texs = p0["textures"] as? [Any] {
                 customTextures = texs.map { $0 as? String }
                 // M3: textures[1] = 노멀맵, textures[2] = 마스크(roughness/metallic).
-                if customTextures.count > 1 { normalTextureName = customTextures[1] }
-                if customTextures.count > 2 { maskTextureName = customTextures[2] }
+                if customTextures.count > 1, customTextures[1] != "_rt_Reflection" { normalTextureName = customTextures[1] }
+                if customTextures.count > 2, customTextures[2] != "_rt_Reflection" { maskTextureName = customTextures[2] }
             }
         } else {
             NSLog("%@", "[Waple] 3D: material json missing: \(path)")
@@ -1250,11 +1296,12 @@ extension SceneRenderer {
     /// 메시 파이프라인(accPixelFormat + depth32Float). 프래그먼트가 premultiplied 출력 → src=one,
     /// over: dst=1-srcAlpha, additive: dst=one(가산). vertex = "mv_main"(정적) | "mv_skin"(GPU 스키닝).
     /// HDR 씬은 acc 가 float(rgba16Float)라 컬러 어태치먼트도 float 로 일치시켜야 한다(불일치=Metal 미정의).
-    func mesh3DPipeline(lib: MTLLibrary, vertex: String, additive: Bool, device: MTLDevice) -> MTLRenderPipelineState? {
+    func mesh3DPipeline(lib: MTLLibrary, vertex: String, additive: Bool, device: MTLDevice,
+                        screenSpace: Bool = false) -> MTLRenderPipelineState? {
         let pd = MTLRenderPipelineDescriptor()
         pd.vertexFunction = lib.makeFunction(name: vertex)
-        pd.fragmentFunction = lib.makeFunction(name: "mf_main")
-        pd.depthAttachmentPixelFormat = .depth32Float
+        pd.fragmentFunction = lib.makeFunction(name: screenSpace ? "mf_canvas" : "mf_main")
+        if !screenSpace { pd.depthAttachmentPixelFormat = .depth32Float }
         let a = pd.colorAttachments[0]!
         a.pixelFormat = accPixelFormat
         a.isBlendingEnabled = true
@@ -1262,7 +1309,7 @@ extension SceneRenderer {
         a.sourceRGBBlendFactor = .one; a.sourceAlphaBlendFactor = .one
         a.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
         a.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        return try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: pd) }
+        return coverage3D.makePipeline(pd, device: device)
     }
 
     /// M3: PBR 노멀맵/마스크 지원 파이프라인. frag=mf_normal(노멀맵+마스크 샘플).
@@ -1279,7 +1326,7 @@ extension SceneRenderer {
         a.sourceRGBBlendFactor = .one; a.sourceAlphaBlendFactor = .one
         a.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
         a.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        return try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: pd) }
+        return coverage3D.makePipeline(pd, device: device)
     }
 
     /// H4: REFRACT 메시 파이프라인. frag=mf_refract(노멀 오프셋 씬 재샘플·곱) — 정적 메시 한정(M3 와 동일).
@@ -1296,7 +1343,7 @@ extension SceneRenderer {
         a.sourceRGBBlendFactor = .one; a.sourceAlphaBlendFactor = .one
         a.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
         a.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        return try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: pd) }
+        return coverage3D.makePipeline(pd, device: device)
     }
 
     /// M6(⑥): REFLECTION 메시 파이프라인. frag=mf_reflect(acc 스냅샷 프레넬 가산) — 정적 메시 한정(M3/H4 와 동일).
@@ -1313,7 +1360,7 @@ extension SceneRenderer {
         a.sourceRGBBlendFactor = .one; a.sourceAlphaBlendFactor = .one
         a.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
         a.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        return try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: pd) }
+        return coverage3D.makePipeline(pd, device: device)
     }
 
     /// 3D 파티클 원근 빌보드 파이프라인. 메시 패스와 동일 타깃(accPixelFormat+depth32). frag=pf_main(premult α),
@@ -1331,7 +1378,7 @@ extension SceneRenderer {
         a.sourceRGBBlendFactor = .one; a.sourceAlphaBlendFactor = .one
         a.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
         a.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        return try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: pd) }
+        return coverage3D.makePipeline(pd, device: device)
     }
 
     /// M(④): 3D 파티클 씬 포그 변형 — particle3DPipeline 과 동형(블렌드/타깃 동일)이나 vert/frag 가
@@ -1350,7 +1397,7 @@ extension SceneRenderer {
         a.sourceRGBBlendFactor = .one; a.sourceAlphaBlendFactor = .one
         a.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
         a.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        return try? WapleProfiler.pipe { try device.makeRenderPipelineState(descriptor: pd) }
+        return coverage3D.makePipeline(pd, device: device)
     }
 
     /// G①: WE 빌트인 generic 계열(스톡 팩 shaders/generic{,2,3,4}.vert|frag) 메시 셰이더 화이트리스트.
@@ -1418,7 +1465,8 @@ extension SceneRenderer {
             NSLog("%@", "[Waple] custom mesh shader source missing: \(shaderName)")
             return nil
         }
-        var combos = mat.customCombos
+        // An explicit lowercase override must win over sampler auto-detection as in 2D.
+        var combos = GLSLTranslator.uppercasedComboKeys(mat.customCombos)
         let sourceLayout = sourceFormat.flatMap(Model3D.vertexAttributeLayout)
         combos["SKINNING"] = sourceLayout != nil && sourceIsSkinned ? 1 : 0
         combos["BONECOUNT"] = max(1, boneCount)
@@ -1493,7 +1541,7 @@ extension SceneRenderer {
         a.sourceRGBBlendFactor = .one; a.sourceAlphaBlendFactor = .one
         a.destinationRGBBlendFactor = mat.additive ? .one : .oneMinusSourceAlpha
         a.destinationAlphaBlendFactor = mat.additive ? .one : .oneMinusSourceAlpha
-        guard let pipe = try? WapleProfiler.pipe({ try device.makeRenderPipelineState(descriptor: pd) }) else {
+        guard let pipe = coverage3D.makePipeline(pd, device: device) else {
             return nil
         }
         // P⑥: 머티리얼 상수(constantshadervalues) → buffer(0) 슬롯 값. 2D buildCustomLayerShader 와 동형
@@ -1517,8 +1565,13 @@ extension SceneRenderer {
         texWrap[0] = resolveTextureClampUVs(albedoName, package: package) ? 1 : 0
         texFilter[0] = resolveTextureNoInterpolation(albedoName, package: package) ? 1 : 0
         var aux: [(slot: Int, tex: MTLTexture)] = []
+        var reflectionSlots = [Int]()
         for slot in t.textureSlots where slot > 0 && slot < 128 {
-            let name = slot < mat.customTextures.count ? mat.customTextures[slot] : nil
+            let name = (slot < mat.customTextures.count ? mat.customTextures[slot] : nil) ?? t.textureDefaults[slot]
+            if name == "_rt_Reflection" {
+                reflectionSlots.append(slot)
+                continue
+            }
             if let tex = resolveTexture(name, package: package, device: device) {
                 aux.append((slot, tex))
                 if slot < 10 {
@@ -1529,10 +1582,13 @@ extension SceneRenderer {
                 }
             }
         }
+        if t.usesAudio { hasAudio = true }
+        if t.usesTime || t.usesAudio { hasAnimations = true }
         return CustomMeshShader(pipeline: pipe, material: material, aux: aux,
                                 texRes: texRes, texWrap: texWrap, texFilter: texFilter,
                                 materialParams: t.materialParams, engineParams: t.engineParams,
-                                vertexTextureSlots: t.vertexTextureSlots, usesSourceVertices: usesSourceVertices)
+                                vertexTextureSlots: t.vertexTextureSlots, reflectionSlots: reflectionSlots,
+                                usesSourceVertices: usesSourceVertices)
     }
 
     func shadow3DPipeline(lib: MTLLibrary, vertex: String, cutout: Bool,
@@ -1651,11 +1707,72 @@ extension SceneRenderer {
     }
 
     /// Both 3D projection modes use the translated shader's vertex and uniform ABI.
+    private func surfaceUniform(_ mesh: GPU3DMesh, modelID: Int, world: simd_float4x4,
+                                viewProjection: simd_float4x4, multisample: Bool) -> MeshUniform {
+        let fog: Float = scene3DFog.enabled && mesh.foggy ? (mesh.additive ? 2 : 1) : 0
+        var uniform = MeshUniform(
+            mvp: viewProjection * world, model: world, normalMatrix: Scene3DMath.normalMatrix4x4(world),
+            tint: mesh.tint * model3DTint(for: modelID),
+            material: SIMD4(mesh.roughness, mesh.metallic, mesh.alphaCutoff, mesh.unlit ? 0 : 1),
+            specularTint: SIMD4(mesh.specularTint.x, mesh.specularTint.y, mesh.specularTint.z, fog),
+            rim: SIMD4(mesh.rimAmount, mesh.rimExponent, mesh.rimLighting ? 1 : 0, mesh.shadingGradient ? 1 : 0))
+        uniform.extra = SIMD4(sceneIsHDR ? mesh.brightness : 1, Float(mesh.vertexFloats), 0, multisample ? 1 : 0)
+        return uniform
+    }
+
+    private func drawStockMesh(_ mesh: GPU3DMesh, uniform u: MeshUniform, bones boneBuf: MTLBuffer?,
+                               over: MTLRenderPipelineState, multisample: Bool, into enc: MTLRenderCommandEncoder) {
+        let device = enc.device
+        let useSkin = mesh.skinned && boneBuf != nil
+        let pipe: MTLRenderPipelineState
+        if (mesh.normalTexture != nil || mesh.maskTexture != nil), !useSkin,
+                  let normalPipe = mesh.additive ? meshPipelineNormalAdditive : meshPipelineNormal {
+            // M3: PBR 노멀맵/마스크 파이프라인(정적 메시 한정).
+            pipe = normalPipe
+        } else if useSkin {
+            // F541(F-73): 스킨 파이프라인 nil 시 8f 셰이더(over/mv_main)로 16f 패킹 메시를
+            // 오렌더해 지오메트리 붕괴 — :937 주석과 같은 스킵으로 통일(skinAdditive→skin 폴백은
+            // 동일 16f 셰이더라 유지, over 폴백만 제거).
+            let skinPipe = mesh.additive ? (meshPipelineSkinAdditive ?? meshPipelineSkin) : meshPipelineSkin
+            guard let p = skinPipe else { return }
+            pipe = p
+        }
+        else { pipe = mesh.additive ? (meshPipelineAdditive ?? over) : over }
+        enc.setRenderPipelineState(multisample ? coverage3D.pipeline(pipe, covered: mesh.alphaCutoff > 0) : pipe)
+        if let ds = meshDepthState(test: mesh.depthTest, write: mesh.depthWrite, device: device) {
+            enc.setDepthStencilState(ds)
+        }
+        enc.setCullMode(mesh.cullBack ? .back : .none)
+        enc.setVertexBuffer(mesh.vbuf, offset: 0, index: 0)
+        var bu = u
+        enc.setVertexBytes(&bu, length: MemoryLayout<MeshUniform>.stride, index: 1)
+        if useSkin, let boneBuf { enc.setVertexBuffer(boneBuf, offset: 0, index: 2) }
+        enc.setFragmentBytes(&bu, length: MemoryLayout<MeshUniform>.stride, index: 1)
+        enc.setFragmentTexture(mesh.texture, index: 0)
+        // gradientTex 는 mf_main 이 항상 선언하는 인자 — shadingGradient 가 꺼져 있으면 절대
+        // 샘플되지 않으므로(u.rim.w==0) 자기 텍스처를 채워 넣어 바인딩 부재를 피한다.
+        enc.setFragmentTexture(mesh.gradientTexture ?? mesh.texture, index: 2)
+        // M3/M①: PBR 노멀맵/마스크 텍스처 바인딩(mf_normal 전용 슬롯). 미보유 시 자기
+        // 알베도로 슬롯을 채우고(미바인딩 회피, gradientTex 선례와 동일), 소비 여부는 셰이더가
+        // normalParams.z(hasNormal)/y(hasMask) 플래그로만 게이트 — mask.r>0 값 기반 오폴백 제거.
+        if pipe === meshPipelineNormal || pipe === meshPipelineNormalAdditive {
+            enc.setFragmentTexture(mesh.normalTexture ?? mesh.texture, index: 3)
+            enc.setFragmentTexture(mesh.maskTexture ?? mesh.texture, index: 4)
+            var normalParams = SIMD4<Float>(mesh.normalTextureFormat,
+                                            mesh.maskTexture != nil ? 1 : 0,
+                                            mesh.normalTexture != nil ? 1 : 0, 0)
+            enc.setFragmentBytes(&normalParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 5)
+        }
+        enc.drawIndexedPrimitives(type: .triangle, indexCount: mesh.indexCount,
+                                  indexType: .uint32, indexBuffer: mesh.ibuf, indexBufferOffset: 0)
+    }
+
     func drawCustomMesh(_ mesh: GPU3DMesh, uniform: MeshUniform, customSkin: MTLBuffer?,
                         boneBuffer: MTLBuffer?, boneCount: Int, time: Float, view: simd_float4x4,
                         projection: simd_float4x4, eye: SIMD3<Float>, lights: [Scene3DResolvedLight],
-                        shadowTexture: MTLTexture?, into encoder: MTLRenderCommandEncoder) -> Bool {
-        guard let custom = mesh.customShader else { return false }
+                        shadowTexture: MTLTexture?, reflection: MTLTexture? = nil, reflectionPass: Bool = false,
+                        into encoder: MTLRenderCommandEncoder) -> Bool {
+        guard let custom = mesh.customShader, custom.reflectionSlots.isEmpty || reflection != nil else { return false }
         let vertices: MTLBuffer
         if custom.usesSourceVertices {
             guard let source = mesh.customVertexBuffer else { return false }
@@ -1678,13 +1795,25 @@ extension SceneRenderer {
                 projection: projection, eye: eye, lights: lights, bones: bones)
             guard bindEngineParameters(custom.engineParams, to: encoder, overrides: values) else { return false }
         }
-        encoder.setRenderPipelineState(custom.pipeline)
+        encoder.setRenderPipelineState(reflectionPass ? custom.pipeline
+            : coverage3D.pipeline(custom.pipeline, covered: mesh.alphaCutoff > 0))
         if let state = meshDepthState(test: mesh.depthTest, write: mesh.depthWrite, device: encoder.device) {
             encoder.setDepthStencilState(state)
         }
         encoder.setCullMode(mesh.cullBack ? .back : .none)
         encoder.setVertexBuffer(vertices, offset: 0, index: 4)
-        let engine = engineUniform(time: time, texRes: custom.texRes, texWrap: custom.texWrap,
+        var resolutions = custom.texRes
+        if let reflection {
+            for slot in custom.reflectionSlots {
+                encoder.setFragmentTexture(reflection, index: slot)
+                if custom.vertexTextureSlots.contains(slot) { encoder.setVertexTexture(reflection, index: slot) }
+                if resolutions.indices.contains(slot) {
+                    let w = Float(reflection.width), h = Float(reflection.height)
+                    resolutions[slot] = SIMD4(w, h, w, h)
+                }
+            }
+        }
+        let engine = engineUniform(time: time, texRes: resolutions, texWrap: custom.texWrap,
             texFilter: custom.texFilter, layerTint: uniform.tint,
             targetRes: custom.texRes.first ?? SIMD4(1, 1, 1, 1), mvp: uniform.mvp)
         engine.withUnsafeBytes {
@@ -1913,8 +2042,7 @@ extension SceneRenderer {
     ///   • 오일러: Rz·Ry·Rx (Scene3DMath.modelMatrix 주석 — 짐벌 동치 실측)
     func encode3D(into target: MTLTexture, cb: MTLCommandBuffer, device: MTLDevice, time: Float,
                   particleDelta: Float?, cameraFrame: ResolvedCamera3DFrame) -> Bool {
-        guard let cam = camera3D, let over = meshPipelineOver,
-              let depthTex = pooledDepth(target.width, target.height, device) else { return false }
+        guard let cam = camera3D, let over = meshPipelineOver else { return false }
         // 이번 프레임에 실제로 다시 투영되지 않은 대상은 직전 쿼드를 유지하면 안 된다(visible=false,
         // 부모 비가시, NaN/near-plane 이탈). 우선 전부 닫고 성공적으로 인코드한 빌보드만 아래에서 승격한다.
         pendingInteractionGeometry.removeAll(keepingCapacity: true)
@@ -2004,12 +2132,73 @@ extension SceneRenderer {
         // 레이마치 출구를 자른다 — `.dontCare` 로 두면 그 텍스처 내용이 미정의라 샤프트가
         // 임의로 잘리거나 통째로 사라진다. 아래 볼류메트릭 루프의 진입 조건과 **같은 식**이어야
         // 하므로 한 상수로 뽑아 두 자리가 같이 움직이게 한다.
+        // engine.renderPass.order runs _rt_Reflection before the scene with a single sample.
+        // The bundled grid materials are ground planes. Mirror their camera across world Y=0
+        // and reuse this frame's pose/skeleton and lights without advancing any script twice.
+        func renderReflection() -> MTLTexture? {
+            guard meshRenderables.contains(where: { model in
+                model.meshes.contains { $0.customShader?.reflectionSlots.isEmpty == false }
+            }) else { return nil }
+            let scale = min(1.0, 4096.0 / Double(max(target.width, target.height)))
+            let width = max(1, Int(Double(target.width) * scale))
+            let height = max(1, Int(Double(target.height) * scale))
+            guard let color = pooledOffscreen(width, height, device, bgra: true),
+                  let depth = pooledDepth(width, height, device) else { return nil }
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = color
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = clearColor
+            pass.depthAttachment.texture = depth
+            pass.depthAttachment.loadAction = .clear
+            pass.depthAttachment.clearDepth = 1
+            pass.depthAttachment.storeAction = .dontCare
+            guard let encoder = cb.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+            defer { encoder.endEncoding() }
+            encoder.setFrontFacing(.clockwise)
+            var mirror = matrix_identity_float4x4
+            mirror.columns.1.y = -1
+            let mirroredView = view * mirror
+            let mirroredEye = SIMD3(eye.x, -eye.y, eye.z)
+            var frame = frameUniform
+            frame.cameraEye = SIMD4(mirroredEye, 1)
+            guard bindScene3DLighting(frame: &frame, lights: lightUniforms, shadowMatrices: shadowResult.matrices,
+                                      shadowTexture: shadowResult.texture, into: encoder) else { return nil }
+            for item in draw3DOrder where !item.bb {
+                let model = meshRenderables[item.idx]
+                guard model.reflected, let world = Scene3DMath.worldMatrix(id: model.id, nodes: nmap),
+                      world.visible else { continue }
+                let bones = skinBuffers[item.idx]
+                for (index, mesh) in model.meshes.enumerated() {
+                    guard !mesh.skinned || bones != nil, mesh.customShader?.reflectionSlots.isEmpty != false else { continue }
+                    let uniform = surfaceUniform(mesh, modelID: model.id, world: world.matrix,
+                                                 viewProjection: proj * mirroredView, multisample: false)
+                    if drawCustomMesh(mesh, uniform: uniform, customSkin: customSkinBuffers[item.idx]?[index],
+                                      boneBuffer: bones, boneCount: model.model?.bones.count ?? 0,
+                                      time: time, view: mirroredView, projection: proj, eye: mirroredEye,
+                                      lights: resolvedLights, shadowTexture: shadowResult.texture,
+                                      reflectionPass: true, into: encoder) { continue }
+                    drawStockMesh(mesh, uniform: uniform, bones: bones, over: over,
+                                  multisample: false, into: encoder)
+                }
+            }
+            return color
+        }
+        let reflection = renderReflection()
         let hasVolumetrics = volumetricLightPass != nil
             && scene3DLights.contains(where: { $0.castVolumetrics })
         let needsDepthStore = billboards.contains { $0.isFrameBuffer }
             || meshRenderables.contains { $0.meshes.contains { $0.refract && $0.refractNormal != nil } }
             || meshRenderables.contains { $0.meshes.contains { $0.reflection } }
             || hasVolumetrics
+        let hasCoverage = billboards.contains { $0.alphaCutoff > 0 }
+            || particleSystems.contains { $0.def.material?.blend == .alphaToCoverage }
+            || meshRenderables.contains { $0.meshes.contains { $0.alphaCutoff > 0 } }
+            || runtimeGeometry.models.values.contains { $0.shapes.contains { ($0.material.info?.alphaCutoff ?? 0) > 0 } }
+        // Volumetric lighting samples single-sample depth. Keep it valid on devices that
+        // cannot resolve depth alongside the color attachment after every encoder split.
+        coverage3D.prepare(target: target, device: device, requested: hasCoverage && !hasVolumetrics)
+        guard let depthTex = coverage3D.depth ?? pooledDepth(target.width, target.height, device) else { return false }
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = target
         rpd.colorAttachments[0].loadAction = .clear
@@ -2018,6 +2207,7 @@ extension SceneRenderer {
         rpd.depthAttachment.loadAction = .clear
         rpd.depthAttachment.clearDepth = 1.0
         rpd.depthAttachment.storeAction = needsDepthStore ? .store : .dontCare
+        coverage3D.attach(to: rpd, resolvingInto: target, preserve: needsDepthStore)
         guard var enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return false }
         // 와인딩: front = CCW(A/B 실측 — CW 는 젤다 회랑이 인사이드아웃: 근접 벽이 컬링되어
         // 뒤쪽 외벽이 보임). cullmode "normal" 메시가 CCW-front 백페이스 컬에서 preview 와 일치.
@@ -2067,6 +2257,7 @@ extension SceneRenderer {
                         nextRPD.depthAttachment.texture = depthTex
                         nextRPD.depthAttachment.loadAction = .load
                         nextRPD.depthAttachment.storeAction = needsDepthStore ? .store : .dontCare
+                        coverage3D.attach(to: nextRPD, resolvingInto: target, preserve: needsDepthStore)
                         guard let nextEnc = cb.makeRenderCommandEncoder(descriptor: nextRPD) else { return false }
                         enc = nextEnc
                         enc.setFrontFacing(.counterClockwise)
@@ -2091,34 +2282,13 @@ extension SceneRenderer {
                     let c = viewProj * w.matrix * SIMD4<Float>(0, 0, 0, 1)
                     NSLog("%@", "[Waple3D] draw '\(mr.name)' ndc=\(c.w != 0 ? SIMD3(c.x, c.y, c.z) / c.w : .zero) w=\(c.w)")
                 }
-                var u = MeshUniform(
-                    mvp: viewProj * w.matrix,
-                    model: w.matrix,
-                    normalMatrix: Scene3DMath.normalMatrix4x4(w.matrix),
-                    tint: SIMD4(1, 1, 1, 1),
-                    material: SIMD4(0.7, 0, 0, 1),
-                    specularTint: SIMD4(1, 1, 1, 0),
-                    rim: SIMD4(2, 4, 0, 0))
                 let boneBuf = skinBuffers[item.idx]
                 let customSkins = customSkinBuffers[item.idx]
                 for (meshIdx, mesh) in mr.meshes.enumerated() {
                     // 스키닝 메시(16f 패킹)는 반드시 스키닝 파이프라인 필요 — 본버퍼 미준비면 스킵(8f 셰이더로 오독 방지).
                     if mesh.skinned && boneBuf == nil { continue }
-                    u.tint = mesh.tint * model3DTint(for: mr.id)
-                    u.material = SIMD4(mesh.roughness, mesh.metallic, mesh.alphaCutoff, mesh.unlit ? 0 : 1)
-                    // F662: specularTint.w = fog 모드(0 비적용/1 rgb/2 rgb+alpha additive). scene fog 활성 +
-                    // 머티리얼 FOG!=0 일 때만. fullscreen composite(unlit, 스크린공간)는 0 유지(별도 경로).
-                    let fogMode: Float = (sceneFog.enabled && mesh.foggy) ? (mesh.additive ? 2 : 1) : 0
-                    u.specularTint = SIMD4(mesh.specularTint.x, mesh.specularTint.y, mesh.specularTint.z, fogMode)
-                    // F274: RIMLIGHTING/SHADINGGRADIENT 콤보 유니폼 + 게이트 플래그.
-                    u.rim = SIMD4(mesh.rimAmount, mesh.rimExponent, mesh.rimLighting ? 1 : 0, mesh.shadingGradient ? 1 : 0)
-                    // WE `#if HDR albedo.rgb *= g_Brightness`(generic2.frag:79-81). 게이트를 doc.hdr 이
-                    // 아니라 sceneIsHDR(= HDR 파이프라인이 실제로 도는가)로 잡은 이유: WE 의 HDR 매크로는
-                    // 엔진이 렌더패스 상태에서 주입하는 콤보고(spec/engine/shaders.json
-                    // shaders.combos.engineInjected · render-pass bit13), LDR 폴백에서는 1 을 넘는 곱을
-                    // 흡수할 톤맵/saturate 패스가 아예 없어 그대로 백화가 된다.
-                    // 배치는 refract/reflect 분기보다 **위** — 세 드로우 경로가 같은 u 를 쓴다.
-                    u.extra = SIMD4(sceneIsHDR ? mesh.brightness : 1, Float(mesh.vertexFloats), 0, 0)
+                    var u = surfaceUniform(mesh, modelID: mr.id, world: w.matrix,
+                                           viewProjection: viewProj, multisample: coverage3D.active)
                     let useSkin = mesh.skinned && boneBuf != nil
                     let customSkinBuf = customSkins?[meshIdx]
                     // H4: REFRACT 메시(정적·비커스텀 한정 — 커스텀 셰이더/스키닝은 기존 경로 폴터): 여기까지의
@@ -2151,6 +2321,7 @@ extension SceneRenderer {
                         nextRPD.depthAttachment.texture = depthTex
                         nextRPD.depthAttachment.loadAction = .load
                         nextRPD.depthAttachment.storeAction = needsDepthStore ? .store : .dontCare
+                        coverage3D.attach(to: nextRPD, resolvingInto: target, preserve: needsDepthStore)
                         guard let nextEnc = cb.makeRenderCommandEncoder(descriptor: nextRPD) else { return false }
                         enc = nextEnc
                         enc.setFrontFacing(.counterClockwise)
@@ -2158,7 +2329,7 @@ extension SceneRenderer {
                                             shadowMatrices: shadowResult.matrices,
                                             shadowTexture: shadowResult.texture, into: enc) else { enc.endEncoding(); return false }
                         if let snap {
-                            enc.setRenderPipelineState(refractPipe)
+                            enc.setRenderPipelineState(coverage3D.pipeline(refractPipe, covered: mesh.alphaCutoff > 0))
                             if let ds = meshDepthState(test: mesh.depthTest, write: mesh.depthWrite, device: device) {
                                 enc.setDepthStencilState(ds)
                             }
@@ -2209,6 +2380,7 @@ extension SceneRenderer {
                         nextRPD.depthAttachment.texture = depthTex
                         nextRPD.depthAttachment.loadAction = .load
                         nextRPD.depthAttachment.storeAction = needsDepthStore ? .store : .dontCare
+                        coverage3D.attach(to: nextRPD, resolvingInto: target, preserve: needsDepthStore)
                         guard let nextEnc = cb.makeRenderCommandEncoder(descriptor: nextRPD) else { return false }
                         enc = nextEnc
                         enc.setFrontFacing(.counterClockwise)
@@ -2216,7 +2388,7 @@ extension SceneRenderer {
                                             shadowMatrices: shadowResult.matrices,
                                             shadowTexture: shadowResult.texture, into: enc) else { enc.endEncoding(); return false }
                         if let snap {
-                            enc.setRenderPipelineState(reflectPipe)
+                            enc.setRenderPipelineState(coverage3D.pipeline(reflectPipe, covered: mesh.alphaCutoff > 0))
                             if let ds = meshDepthState(test: mesh.depthTest, write: mesh.depthWrite, device: device) {
                                 enc.setDepthStencilState(ds)
                             }
@@ -2240,49 +2412,20 @@ extension SceneRenderer {
                     }
                     if drawCustomMesh(mesh, uniform: u, customSkin: customSkinBuf, boneBuffer: boneBuf,
                         boneCount: mr.model?.bones.count ?? 0, time: time, view: view, projection: proj,
-                        eye: eye, lights: resolvedLights, shadowTexture: shadowResult.texture, into: enc) { continue }
-                    let pipe: MTLRenderPipelineState
-                    if (mesh.normalTexture != nil || mesh.maskTexture != nil), !useSkin,
-                              let normalPipe = mesh.additive ? meshPipelineNormalAdditive : meshPipelineNormal {
-                        // M3: PBR 노멀맵/마스크 파이프라인(정적 메시 한정).
-                        pipe = normalPipe
-                    } else if useSkin {
-                        // F541(F-73): 스킨 파이프라인 nil 시 8f 셰이더(over/mv_main)로 16f 패킹 메시를
-                        // 오렌더해 지오메트리 붕괴 — :937 주석과 같은 스킵으로 통일(skinAdditive→skin 폴백은
-                        // 동일 16f 셰이더라 유지, over 폴백만 제거).
-                        let skinPipe = mesh.additive ? (meshPipelineSkinAdditive ?? meshPipelineSkin) : meshPipelineSkin
-                        guard let p = skinPipe else { continue }
-                        pipe = p
-                    }
-                    else { pipe = mesh.additive ? (meshPipelineAdditive ?? over) : over }
-                    enc.setRenderPipelineState(pipe)
-                    if let ds = meshDepthState(test: mesh.depthTest, write: mesh.depthWrite, device: device) {
-                        enc.setDepthStencilState(ds)
-                    }
-                    enc.setCullMode(mesh.cullBack ? .back : .none)
-                    enc.setVertexBuffer(mesh.vbuf, offset: 0, index: 0)
-                    var bu = u
-                    enc.setVertexBytes(&bu, length: MemoryLayout<MeshUniform>.stride, index: 1)
-                    if useSkin, let boneBuf { enc.setVertexBuffer(boneBuf, offset: 0, index: 2) }
-                    enc.setFragmentBytes(&bu, length: MemoryLayout<MeshUniform>.stride, index: 1)
-                    enc.setFragmentTexture(mesh.texture, index: 0)
-                    // gradientTex 는 mf_main 이 항상 선언하는 인자 — shadingGradient 가 꺼져 있으면 절대
-                    // 샘플되지 않으므로(u.rim.w==0) 자기 텍스처를 채워 넣어 바인딩 부재를 피한다.
-                    enc.setFragmentTexture(mesh.gradientTexture ?? mesh.texture, index: 2)
-                    // M3/M①: PBR 노멀맵/마스크 텍스처 바인딩(mf_normal 전용 슬롯). 미보유 시 자기
-                    // 알베도로 슬롯을 채우고(미바인딩 회피, gradientTex 선례와 동일), 소비 여부는 셰이더가
-                    // normalParams.z(hasNormal)/y(hasMask) 플래그로만 게이트 — mask.r>0 값 기반 오폴백 제거.
-                    if pipe === meshPipelineNormal || pipe === meshPipelineNormalAdditive {
-                        enc.setFragmentTexture(mesh.normalTexture ?? mesh.texture, index: 3)
-                        enc.setFragmentTexture(mesh.maskTexture ?? mesh.texture, index: 4)
-                        var normalParams = SIMD4<Float>(mesh.normalTextureFormat,
-                                                        mesh.maskTexture != nil ? 1 : 0,
-                                                        mesh.normalTexture != nil ? 1 : 0, 0)
-                        enc.setFragmentBytes(&normalParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 5)
-                    }
-                    enc.drawIndexedPrimitives(type: .triangle, indexCount: mesh.indexCount,
-                                              indexType: .uint32, indexBuffer: mesh.ibuf, indexBufferOffset: 0)
+                        eye: eye, lights: resolvedLights, shadowTexture: shadowResult.texture,
+                        reflection: reflection, into: enc) { continue }
+                    drawStockMesh(mesh, uniform: u, bones: boneBuf, over: over,
+                                  multisample: coverage3D.active, into: enc)
                 }
+            }
+        }
+        if !runtimeGeometry.layerModels.isEmpty {
+            guard bindScene3DLighting(frame: &frameUniform, lights: lightUniforms,
+                                      shadowMatrices: shadowResult.matrices, shadowTexture: shadowResult.texture,
+                                      into: enc) else { enc.endEncoding(); return false }
+            for item in drawPlan where item.kind == .geometry {
+                encodeRuntimeGeometry(slot: item.idx, projection: viewProj, aspect: interactionScale,
+                                      into: enc, device: device)
             }
         }
         // 파티클: 불투명 메시/빌보드 뒤에 원근 빌보드로(뎁스 read-only). enc 는 프레임버퍼 빌보드 경로에서
@@ -2295,7 +2438,8 @@ extension SceneRenderer {
                 fogHeightParams: frameUniform.fogHeightParams)
             let fogActive = frameUniform.fogDistanceColor.w > 0.5 || frameUniform.fogHeightColor.w > 0.5
             encode3DParticles(time: time, liveDelta: particleDelta, viewProj: viewProj, right: right, up: camUp,
-                              nmap: nmap, fog: particleFog, fogActive: fogActive, into: enc, device: device)
+                              nmap: nmap, fog: particleFog, fogActive: fogActive,
+                              targetSize: SIMD2(Float(target.width), Float(target.height)), into: enc, device: device)
         }
         enc.endEncoding()
         // H5: 볼륨 라이트 샤프트 — castVolumetrics 라이트를 additive로 합성(3D 씬 렌더 후).
@@ -2445,8 +2589,8 @@ extension SceneRenderer {
             mvp: viewProj,
             model: matrix_identity_float4x4,
             normalMatrix: matrix_identity_float4x4,
-            tint: bb.textState == nil ? bb.tint : SIMD4(1, 1, 1, bb.tint.w),
-            material: SIMD4(bb.roughness, bb.metallic, 0, bb.lighting ? 2 : 0),
+            tint: bb.textState == nil || (bb.textState?.distanceRange ?? 0) > 0 ? bb.tint : SIMD4(1, 1, 1, bb.tint.w),
+            material: SIMD4(bb.roughness, bb.metallic, bb.alphaCutoff, bb.lighting ? 2 : 0),
             // F662: 빌보드(genericimage4)도 scene fog 대상(WE FOG 콤보 기본 1 — 이미지 레이어의 FOG:0
             // 명시 오브아웃은 SceneLayer 미파스라 미지원, 코퍼스 해당 0건). w = fog 모드.
             specularTint: SIMD4(bb.specularTint.x, bb.specularTint.y, bb.specularTint.z,
@@ -2455,7 +2599,10 @@ extension SceneRenderer {
             rim: .zero)  // 빌보드(2D 이미지 레이어)는 RIMLIGHTING/SHADINGGRADIENT 콤보 대상 아님(F274 — 콤보는
                          // .mdl 메시 재질에만 실존, 코퍼스 460 전건 billboard 레이어에 0건)
         // 머티리얼 blending=additive → 가산 파이프라인(플레어/글로우 광량 복원). 그 외 premult-over.
-        enc.setRenderPipelineState(bb.additive ? (meshPipelineAdditive ?? over) : over)
+        u2.extra.z = bb.textState?.distanceRange ?? 0
+        u2.extra.w = coverage3D.active ? 1 : 0
+        let base = bb.additive ? (meshPipelineAdditive ?? over) : over
+        enc.setRenderPipelineState(coverage3D.pipeline(base, covered: bb.alphaCutoff > 0))
         if let ds = meshDepthState(test: bb.depthTest, write: bb.depthWrite, device: device) { enc.setDepthStencilState(ds) }
         enc.setCullMode(.none)
         enc.setVertexBuffer(vbuf, offset: 0, index: 0)
@@ -2495,10 +2642,12 @@ extension SceneRenderer {
         var u2 = MeshUniform(
             mvp: matrix_identity_float4x4, model: matrix_identity_float4x4,
             normalMatrix: matrix_identity_float4x4, tint: bb.tint,
-            material: SIMD4(bb.roughness, bb.metallic, 0, 0),   // w=0 = unlit(프레임버퍼는 라이팅 미대상)
+            material: SIMD4(bb.roughness, bb.metallic, bb.alphaCutoff, 0),   // w=0 = unlit(프레임버퍼는 라이팅 미대상)
             specularTint: SIMD4(bb.specularTint.x, bb.specularTint.y, bb.specularTint.z, 0),
             rim: .zero)  // unlit 이라 mf_main 이 라이팅 루프 전체를 스킵 — rim/gradient 무관(F274)
-        enc.setRenderPipelineState(bb.additive ? (meshPipelineAdditive ?? over) : over)
+        u2.extra.w = coverage3D.active ? 1 : 0
+        let base = bb.additive ? (meshPipelineAdditive ?? over) : over
+        enc.setRenderPipelineState(coverage3D.pipeline(base, covered: bb.alphaCutoff > 0))
         // 프레임버퍼 합성은 깊이 무관(스크린공간) — 항상 그리되 깊이 미기록.
         if let ds = meshDepthState(test: false, write: false, device: device) { enc.setDepthStencilState(ds) }
         enc.setCullMode(.none)
@@ -2618,14 +2767,25 @@ extension SceneRenderer {
         let dtCap: Float = 1.0 / 30.0
         var snaps = [[Particle]](repeating: [], count: particleSystems.count)
         let rootIdxs = particleSystems.indices.filter { particleSystems[$0].childOf == nil }
+        particle3DLastStepCount = 0
+        guard !rootIdxs.isEmpty else { return snaps }
         applyParticleWorldBasis(rootIdxs: rootIdxs, nodes: nodes)
         // 라이브(liveDelta 지정)=클램프 dt 이어가기(유한), 캡처(nil)=clock→time 리플레이. clock 은 캡처만 전진.
-        var acc = max(0, liveDelta ?? (time - particle3DClock))
+        let delta = liveDelta ?? (time - particle3DClock)
+        guard delta.isFinite, delta <= OffscreenCapture.maximumSceneTime else { return snaps }
+        var acc = max(0, delta)
         // 라이브(liveDelta≠nil)만 오디오반응 주입 — 캡처(nil)는 프레시 sim 무음 재현 → A/B 비트동일.
         if liveDelta != nil, hasAudio { for i in rootIdxs { particleSystems[i].sim.currentAudio = currentSpectrum } }
         var steps = 0
         if acc > 1e-5 {
-            while acc > 1e-5 { let s = min(dtCap, acc); for i in rootIdxs { snaps[i] = particleSystems[i].sim.step(s) }; acc -= s; steps += 1 }
+            while acc > 1e-5 && steps < 20_000 {
+                let s = min(dtCap, acc)
+                let remaining = acc - s
+                guard remaining < acc else { break }
+                for i in rootIdxs { snaps[i] = particleSystems[i].sim.step(s) }
+                acc = remaining
+                steps += 1
+            }
             if liveDelta == nil { particle3DClock = time }
         } else {
             for i in rootIdxs { snaps[i] = particleSystems[i].sim.step(0) }   // 정지/재드로 — 현재 스냅샷 재방출.
@@ -2654,6 +2814,7 @@ extension SceneRenderer {
                            right: SIMD3<Float>, up: SIMD3<Float>,
                            nmap: [Int: Scene3DMath.Node],
                            fog: Particle3DFogUniform, fogActive: Bool,
+                           targetSize: SIMD2<Float> = SIMD2(repeating: 1),
                            into enc: MTLRenderCommandEncoder, device: MTLDevice) {
         guard !particleSystems.isEmpty else { return }
         // nmap 을 넘기는 이유: 스텝 직전에 루트 sim 의 worldBasis(오브젝트 월드 기저)를 먹여야
@@ -2680,6 +2841,14 @@ extension SceneRenderer {
             let snapshot = snaps[idx]
             guard !snapshot.isEmpty else { skipEmpty += 1; continue }
             drawn += 1
+            enc.setDepthStencilState(dstate)
+            enc.setCullMode(.none)
+            if let shader = sys.customShader,
+               drawParticleShader(shader, system: sys, particles: snapshot, time: time,
+                                  model: m, projection: viewProj, right: right, up: up,
+                                  eye: SIMD3(fog.eye.x, fog.eye.y, fog.eye.z),
+                                  target: SIMD4(targetSize.x, targetSize.y, targetSize.x, targetSize.y),
+                                  into: enc) { continue }
             let useFog = fogActive && sys.foggy
             let pipe: MTLRenderPipelineState?
             if useFog {
@@ -2688,9 +2857,8 @@ extension SceneRenderer {
                 pipe = sys.blendAdditive ? particle3DAdditive : particle3DTranslucent
             }
             guard let pipe else { continue }
-            enc.setRenderPipelineState(pipe)
-            enc.setDepthStencilState(dstate)
-            enc.setCullMode(.none)
+            let covered = sys.def.material?.blend == .alphaToCoverage
+            enc.setRenderPipelineState(coverage3D.pipeline(pipe, covered: covered))
             enc.setVertexBytes(&vp, length: MemoryLayout<simd_float4x4>.stride, index: 1)
             if useFog {
                 // C4-(ii): overbright — FogU3D.eye.w 는 거리 계산에 쓰이지 않는 패딩이라 재사용(기본 1).
@@ -2702,7 +2870,11 @@ extension SceneRenderer {
                 enc.setFragmentBytes(&overbright, length: MemoryLayout<Float>.stride, index: 0)
             }
             func draw(_ particles: [Particle], system: GPUParticleSystem, paged: Bool) {
-                let verts = particle3DVertices(particles, system, m: m, right: right, up: up)
+                var verts = particle3DVertices(particles, system, m: m, right: right, up: up,
+                                                eye: SIMD3(fog.eye.x, fog.eye.y, fog.eye.z))
+                if covered {
+                    ParticleShaders.setCoverage(&verts, stride: ParticleShaders.vertexFloats3D, multisampled: coverage3D.active)
+                }
                 let vertexCount = verts.count / ParticleShaders.vertexFloats3D
                 guard vertexCount > 0 else { return }
                 // Separate buffers keep later batches from overwriting an earlier draw in this encoder.
@@ -2732,10 +2904,10 @@ extension SceneRenderer {
     /// 통째로 버린다, 아래 F731 블록의 0x14023670c/ctx+0xAF0 근거). 반경 = 0.5·size·(m 열0 길이)
     /// — in-plane 스케일만 크기에 반영, z 스케일(예: speedline 0.6)은 위치에 이미 m 으로 반영됨.
     /// 세로 = 반경·texRatio(WE ComputeParticlePosition). 쿼드 배향 = def.orientation(F732).
-    /// ponytail: 트레일(spritetrail/rope)은 3D 리본 미구현 — 헤드 위치 쿼드로 폴백(파티클 등장은 보장,
-    /// 리본 연결 없음). 실물 필요 시 appendRibbon 을 월드공간으로 이식.
+    /// Ribbon vertices use the same projection, depth, sprite page and fog bindings as 3D sprites.
     func particle3DVertices(_ snapshot: [Particle], _ sys: GPUParticleSystem,
-                            m: simd_float4x4, right: SIMD3<Float>, up: SIMD3<Float>) -> [Float] {
+                            m: simd_float4x4, right: SIMD3<Float>, up: SIMD3<Float>,
+                            eye: SIMD3<Float>? = nil) -> [Float] {
         var verts: [Float] = []
         verts.reserveCapacity(snapshot.count * 6 * ParticleShaders.vertexFloats3D)
         // F731(S-23): def.flags **값 1**(= bit0, worldspace) — 파티클 pos 가 이미 월드 좌표라 오브젝트
@@ -2807,7 +2979,17 @@ extension SceneRenderer {
             let r = simd_cross(simd_cross(up, right), an)
             if simd_length_squared(r) > 1e-8 { axisRight = simd_normalize(r); axisUp = an }
         }
+        let forward = simd_cross(axisUp, axisRight)
+        let ribbonEye = lockAxis == nil ? eye : nil
+        if case .rope = sys.def.renderer {
+            appendParticleRibbon(snapshot, system: sys, world: m, eye: ribbonEye, forward: forward, into: &verts)
+            return verts
+        }
         for p in snapshot {
+            if case .ropeTrail = sys.def.renderer,
+               appendParticleRibbon([p], system: sys, world: m, eye: ribbonEye, forward: forward, into: &verts) {
+                continue
+            }
             let center: SIMD3<Float>
             if worldspace { center = p.pos }
             else {
@@ -2839,7 +3021,22 @@ extension SceneRenderer {
             // 3축 회전(WE ComputeParticleTangents) — 상세는 particleTangents 주석 참조.
             let (rRight, rUp) = Self.particleTangents(rotation: p.rotation,
                                                       right: axisRight, up: axisUp)
-            let r = rRight * hw, u = rUp * hh
+            var r = rRight * hw, u = rUp * hh
+            if case .spriteTrail = sys.def.renderer {
+                // common_particles.h ComputeParticleTrailTangents uses the local speed, then
+                // orients the long v-axis along motion and its cross section towards the eye.
+                let speed = simd_length(p.vel)
+                let transformed = m * SIMD4(p.vel.x, p.vel.y, p.vel.z, 0)
+                let velocity = worldspace ? p.vel : SIMD3(transformed.x, transformed.y, transformed.z)
+                let side = simd_cross(eye.map { center - $0 } ?? forward, velocity)
+                let sideLength = simd_length(side), velocityLength = simd_length(velocity)
+                let stretch = sys.def.renderer.spriteTrailStretch(speed: speed)
+                if speed.isFinite, velocityLength > 1e-6, velocityLength.isFinite,
+                   sideLength > 1e-6, sideLength.isFinite, stretch.isFinite {
+                    r = side * (hw / sideLength)
+                    u = velocity * (hh * stretch / velocityLength)
+                }
+            }
             let tl = center - r + u, tr = center + r + u, br = center + r - u, bl = center - r - u
             let cr = p.color.x, cg = p.color.y, cb = p.color.z, al = p.alpha
             // 13 float: world.xyz, u0,v0, rgba, u1,v1, blend, pad(0 — pv3d_* 미참조).

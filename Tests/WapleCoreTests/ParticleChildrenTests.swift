@@ -33,6 +33,26 @@ final class ParticleChildrenTests: XCTestCase {
         .box(origin: Vec3(x: 0, y: 0, z: 0), distanceMax: Vec3(x: 0, y: 0, z: 0), rate: 0, burst: n)
     }
 
+    func testTwoManualEmissionsTriggerEachBirthOnceEvenWhenSteppingAtZero() {
+        let link = ChildLink(def: childDef(burst: 2, rate: 0, lifetime: 2, maxCount: 10),
+                             trigger: .spawnBurst, maxInstances: 4, probability: 1,
+                             origin: Vec3(x: 0, y: 0, z: 0))
+        var sim = ParticleSimulator(def: parentDef(children: [link], emitters: [burstEmitter(4)],
+                                                   lifetime: 10, maxCount: 4), seed: 33)
+        sim.stop()
+        XCTAssertEqual(sim.emitParticles(), 1)
+        XCTAssertEqual(sim.emitParticles(), 1)
+        XCTAssertEqual(sim.step(0).count, 2)
+        XCTAssertEqual(sim.childDisplay(0).count, 4)
+        _ = sim.step(0)
+        XCTAssertEqual(sim.childDisplay(0).count, 4)
+        XCTAssertEqual(sim.emitParticles(), 1)
+        _ = sim.step(0.05)
+        XCTAssertEqual(sim.childDisplay(0).count, 6)
+        sim.stop()
+        XCTAssertTrue(sim.childDisplay(0).isEmpty)
+    }
+
     func testFollowChild_trailsMovingParent() {
         let link = ChildLink(def: childDef(), trigger: .follow, maxInstances: 5,
                              probability: 1, origin: Vec3(x: 0, y: 0, z: 0))

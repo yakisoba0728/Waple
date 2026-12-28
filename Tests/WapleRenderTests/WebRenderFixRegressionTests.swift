@@ -144,11 +144,11 @@ final class WebRenderFixRegressionTests: XCTestCase {
 
         let got = try waitForJSON(renderer.webViewForTesting,
                                   script: "JSON.stringify(window.__directory)") { obj in
-            let files = obj["files"] as? [String] ?? []
+            let files = (obj["files"] as? [String] ?? []).compactMap { renderer.resolvedBridgePath($0) }
             return files.contains(first) && files.contains(second)
         }
         XCTAssertEqual(got["name"] as? String, "images")
-        XCTAssertEqual(got["files"] as? [String], [first, second])
+        XCTAssertEqual((got["files"] as? [String])?.map { renderer.resolvedBridgePath($0) }, [first, second])
     }
 
     /// directory 형식 randomFile 도 비동기 해석 후 requestId 매칭 응답이 도착해야 한다.
@@ -181,10 +181,10 @@ final class WebRenderFixRegressionTests: XCTestCase {
 
         let got = try waitForJSON(renderer.webViewForTesting,
                                   script: "JSON.stringify(window.__random)") { obj in
-            obj["filePath"] as? String == only
+            renderer.resolvedBridgePath(obj["filePath"]) == only
         }
         XCTAssertEqual(got["name"] as? String, "images")
-        XCTAssertEqual(got["filePath"] as? String, only)
+        XCTAssertEqual(renderer.resolvedBridgePath(got["filePath"]), only)
     }
 
     // MARK: - F574: pause 중 페이지가 호출한 AudioContext.resume() 은 해제 시 재개돼야

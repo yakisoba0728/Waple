@@ -51,7 +51,7 @@ final class ParticleShadersTests: XCTestCase {
     /// premultiply 뒤에 섞으면(= 같은 쿼드를 두 번 그리기) 다른 식이 된다(§11.2 의 반례).
     /// 세 프래그먼트가 다 섞어야 한다: `pf_main`(2D·3D 비포그 공용) · `pf3d_fog` · `pf_refract`.
     /// 하나라도 빠지면 그 경로만 크로스페이드가 사라져 화면이 갈린다.
-    func testAllParticleFragmentsCrossfadeTheAlbedo() {
+    func testAllParticleFragmentsCrossfadeTheAlbedo() throws {
         let src = ParticleShaders.source
         XCTAssertEqual(src.components(separatedBy: "float4 t = mix(tex.sample(s, in.uv), nextTex.sample(s, in.uv2), in.blend);").count - 1, 2,
                        "pf_main and pf3d_fog both mix the current page with the next page")
@@ -63,9 +63,13 @@ final class ParticleShadersTests: XCTestCase {
         XCTAssertTrue(src.contains("float4 nraw = normalTex.sample(s, in.uv);"))
         XCTAssertFalse(src.contains("normalTex.sample(s, in.uv2)"))
         // 프리멀티플라이는 mix **뒤**다(= A 를 곱하는 자리가 mix 다음).
-        let mixIdx = src.range(of: "mix(tex.sample")!.lowerBound
-        let premulIdx = src.range(of: "t.rgb * in.color.rgb * A * overbright")!.lowerBound
-        XCTAssertLessThan(mixIdx, premulIdx, "straight 로 섞고 그 다음에 premultiply 해야 한다")
+        let mixIdx = try XCTUnwrap(src.range(of: "mix(tex.sample")).lowerBound
+        let output = try XCTUnwrap(src.range(of: "particleOutput(t.rgb * in.color.rgb * overbright, A, in.coverage)"))
+        XCTAssertLessThan(mixIdx, output.lowerBound, "straight 로 섞고 그 다음에 premultiply 해야 한다")
+        let helper = try XCTUnwrap(src.range(of: "inline float4 particleOutput("))
+        let ordinaryOutput = try XCTUnwrap(src.range(of: "return float4(rgb * alpha, alpha);"))
+        XCTAssertLessThan(helper.lowerBound, ordinaryOutput.lowerBound)
+        XCTAssertLessThan(ordinaryOutput.upperBound, mixIdx)
     }
 
     /// `nearestSource`(NoInterpolation 변형)는 `source` 의 문자열 치환이므로 크로스페이드가

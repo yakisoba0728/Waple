@@ -371,7 +371,8 @@ public extension AVAudioPlayerDelegate {
 /// 실제: `open class AVAudioPlayer: NSObject { public init(data: Data) throws
 ///        public init(contentsOf url: URL) throws
 ///        weak open var delegate: AVAudioPlayerDelegate?
-///        open var volume: Float; open var numberOfLoops: Int; open var currentTime: TimeInterval
+///        open var volume: Float; open var pan: Float
+///        open var numberOfLoops: Int; open var currentTime: TimeInterval
 ///        open var duration: TimeInterval { get }; open var isPlaying: Bool { get }
 ///        open func prepareToPlay() -> Bool; open func play() -> Bool
 ///        open func pause(); open func stop() }`
@@ -380,6 +381,7 @@ public extension AVAudioPlayerDelegate {
 open class AVAudioPlayer {
     public weak var delegate: AVAudioPlayerDelegate?
     public var volume: Float = 1
+    public var pan: Float = 0
     public var numberOfLoops: Int = 0
     public var currentTime: TimeInterval = 0
     public var duration: TimeInterval { 0 }

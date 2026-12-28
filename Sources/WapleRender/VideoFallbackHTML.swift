@@ -45,17 +45,58 @@ public enum VideoFallbackHTML {
         //    스킴 핸들러가 Range 로 조각을 주는 구조라(206) 이 부류가 실제로 난다.
         //  · onended — HTML의 loop 속성은 정상 종료 이벤트를 막는다. 커스텀 스킴의 WebM은
         //    끝에서 play/seek만 해서는 멈춰 있을 수 있어 load로 다음 회차를 시작한다.
+        // Retry only twice. An unsupported codec must eventually fail the pending renderer swap.
         let watchdog = """
-        <script>(function(){var v=document.getElementsByTagName('video')[0];if(!v){return;}\
-        v.onerror=function(){var s=v.src.toString();v.src='';v.src=s;};\
-        v.onended=function(){try{v.load();var playback=v.play();if(playback){playback.catch(function(){});}}catch(e){}\
-        if(typeof window.wallpaperOnVideoEnded==='function'){window.wallpaperOnVideoEnded();}};})();</script>
+        <script>(function(){
+          var v=document.getElementsByTagName('video')[0];if(!v){return;}
+          var attempts=0, scheduled=false, retryGeneration=0, failed=false, prepared=false;
+          var schedule=window.__wapleDecodeTimer || window.setTimeout.bind(window);
+          var deadline=Date.now()+20000;
+          function post(type){try{window.webkit.messageHandlers.waple.postMessage({type:type});}catch(e){}}
+          v.onloadeddata=function(){
+            if(!failed && !v.error && v.readyState>=2 && v.videoWidth>0 && v.videoHeight>0){
+              // NETWORK_NO_SOURCE may clear while a delayed retry is waiting.
+              retryGeneration++;scheduled=false;
+              if(!prepared){prepared=true;post('videoReady');}
+            }
+          };
+          // A hidden WebM can stall at HAVE_METADATA even with preload=auto. Seeking inside
+          // the first frame asks WebKit to decode without playing audio or advancing the clock.
+          v.onseeked=v.onloadeddata;
+          v.onerror=function(){
+            if(failed || scheduled){return;}
+            if(attempts>=2){failed=true;post('videoFailed');return;}
+            scheduled=true;
+            var generation=++retryGeneration;
+            schedule(function(){
+              if(generation!==retryGeneration || failed){return;}
+              scheduled=false;v.load();
+            },250 * Math.pow(2,attempts++));
+          };
+          v.onended=function(){try{v.load();var playback=v.play();if(playback){playback.catch(function(){});}}catch(e){}
+          if(typeof window.wallpaperOnVideoEnded==='function'){window.wallpaperOnVideoEnded();}};
+          // WebKit may park a hidden element in NETWORK_NO_SOURCE without dispatching error.
+          // load() requests data even when autoplay is deferred until the candidate is presented.
+          function inspect(){
+            if(failed || prepared){return;}
+            if(v.readyState>=2){v.onloadeddata();}
+            if(prepared){return;}
+            if(Date.now()>=deadline){failed=true;post('videoFailed');return;}
+            if(!scheduled && (v.error || v.networkState===3)){v.onerror();}
+            else if(v.readyState===1 && !v.seeking && v.currentTime===0){
+              try{v.currentTime=0.001;}catch(e){}
+            }
+            if(!failed){schedule(inspect,500);}
+          }
+          if(v.error){v.onerror();}else if(v.readyState>=2){v.onloadeddata();}else{v.load();}
+          schedule(inspect,500);
+        })();</script>
         """
         return """
         <!doctype html><html><head><meta charset="utf-8">
         <style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}
         video{width:100%;height:100%;object-fit:\(objectFit)}</style></head>
-        <body><video src="waple-asset://wallpaper/\(encoded)" autoplay\(mutedAttr) playsinline></video>\(volumeScript)\(rateScript)\(watchdog)</body></html>
+        <body><video src="waple-asset://wallpaper/\(encoded)" autoplay\(mutedAttr) preload="auto" playsinline></video>\(volumeScript)\(rateScript)\(watchdog)</body></html>
         """
     }
 }

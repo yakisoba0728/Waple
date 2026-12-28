@@ -52,6 +52,8 @@ public enum RendererFactory {
             return VideoRenderer()
         case .scene:
             return SceneRenderer()
+        case .unknown where project.type.isImage:
+            return StillImageRenderer()
         default:
             return nil
         }

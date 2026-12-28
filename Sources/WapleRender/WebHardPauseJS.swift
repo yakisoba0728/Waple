@@ -177,6 +177,76 @@ enum WebHardPauseJS {
       var audioPolicyMuted = !!window.__wapleMuted;
       var nativeAudioConnect = window.AudioNode && window.AudioNode.prototype.connect;
       var nativeAudioDisconnect = window.AudioNode && window.AudioNode.prototype.disconnect;
+      // A document, and even a running AudioContext, may be completely silent. Report transitions
+      // per frame without sampling system audio. Only live Web Audio graphs need a polling timer.
+      var outputFrame = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+      var reportedAudio = false;
+      var sampleTimer = null;
+      var playingMedia = new Set();
+      function reportOutput(active) {
+        if (active === reportedAudio) { return; }
+        reportedAudio = active;
+        try {
+          window.webkit.messageHandlers.waple.postMessage({type:'audioOutput',frame:outputFrame,active:active});
+        } catch (_) {}
+      }
+      function sampleOutput() {
+        if (sampleTimer !== null) { nativeClearTimeout(sampleTimer); sampleTimer = null; }
+        if (paused || audioPolicyMuted) { reportOutput(false); return; }
+        var active = false, monitor = false;
+        playingMedia.forEach(function(media) {
+          if (media.paused || media.ended || media.error) { playingMedia.delete(media); return; }
+          if (media.muted || media.volume <= 0 || media.readyState < 2) { return; }
+          var tracks = media.audioTracks;
+          if (tracks) {
+            for (var i=0; i<tracks.length; ++i) { if (tracks[i].enabled) { active=true; break; } }
+          } else if (media.tagName === 'AUDIO' || media.webkitAudioDecodedByteCount > 0) { active=true; }
+        });
+        audioEntries.forEach(function(entry) {
+          if (!entry.meter || entry.context.state !== 'running') { return; }
+          monitor = true;
+          if (active) { return; }
+          entry.meter.getFloatTimeDomainData(entry.samples);
+          for (var i=0; i<entry.samples.length; ++i) {
+            if (Math.abs(entry.samples[i]) > 0.00001) { active=true; break; }
+          }
+        });
+        reportOutput(active);
+        if (monitor) { sampleTimer = nativeSetTimeout(sampleOutput, 200); }
+      }
+      function trackMediaOutput(event) {
+        var media = event.target;
+        if (!(media instanceof HTMLMediaElement)) { return; }
+        if (event.type === 'playing') {
+          playingMedia.add(media);
+          if (paused) { rememberMediaElement(media); }
+        }
+        if (audioPolicyMuted && !media.muted) { applyElementMute(media); }
+        if (event.type === 'emptied' || event.type === 'waiting' || event.type === 'pause' ||
+            event.type === 'ended' || event.type === 'error') { playingMedia.delete(media); }
+        sampleOutput();
+      }
+      var outputEvents = ['playing','pause','ended','volumechange','waiting','emptied','error'];
+      outputEvents.forEach(function(name) { document.addEventListener(name, trackMediaOutput, true); });
+      // new Audio() may never be attached to the DOM. Listen on those elements as well.
+      if (window.HTMLMediaElement) {
+        var nativePlay = window.HTMLMediaElement.prototype.play;
+        window.HTMLMediaElement.prototype.play = function() {
+          var media = this;
+          // A connected element can be detached after play(). Re-registering the same
+          // listener is idempotent and does not retain elements once the page lets go.
+          outputEvents.forEach(function(name) { media.addEventListener(name, trackMediaOutput); });
+          media.addEventListener('play', captureMediaStartedWhilePaused);
+          applyElementMute(media);
+          return nativePlay.apply(media, arguments);
+        };
+      }
+      window.addEventListener('pagehide', function() {
+        if (sampleTimer !== null) { nativeClearTimeout(sampleTimer); sampleTimer = null; }
+        reportOutput(false);
+      });
+      window.addEventListener('pageshow', sampleOutput);
+
       function redirectedDestination(node, destination) {
         var entry = audioOutputEntries && audioOutputEntries.get(node.context);
         return entry && entry.policyGain && node !== entry.policyGain && destination === node.context.destination
@@ -195,18 +265,17 @@ enum WebHardPauseJS {
           return nativeAudioDisconnect.apply(this, args);
         };
       }
-      function applyMediaMute() {
-        var elements = document.querySelectorAll('video, audio');
-        for (var index = 0; index < elements.length; index += 1) {
-          var element = elements[index];
-          if (audioPolicyMuted) {
-            if (element.__wapleWasMuted === undefined) { element.__wapleWasMuted = element.muted; }
-            if (!element.muted) { element.muted = true; }
-          } else if (element.__wapleWasMuted !== undefined) {
-            element.muted = element.__wapleWasMuted;
-            element.__wapleWasMuted = undefined;
-          }
+      function applyElementMute(element) {
+        if (audioPolicyMuted) {
+          if (element.__wapleWasMuted === undefined) { element.__wapleWasMuted = element.muted; }
+          if (!element.muted) { element.muted = true; }
+        } else if (element.__wapleWasMuted !== undefined) {
+          element.muted = element.__wapleWasMuted;
+          element.__wapleWasMuted = undefined;
         }
+      }
+      function applyMediaMute() {
+        allMediaElements().forEach(applyElementMute);
       }
 
       function setAudioMuted(muted) {
@@ -216,6 +285,7 @@ enum WebHardPauseJS {
           if (entry.policyGain) { entry.policyGain.gain.value = audioPolicyMuted ? 0 : 1; }
         });
         applyMediaMute();
+        sampleOutput();
       }
       Object.defineProperty(window, '__wapleSetAudioMuted', {
         value: function(muted) {
@@ -300,6 +370,18 @@ enum WebHardPauseJS {
             entry.policyGain.gain.value = audioPolicyMuted ? 0 : 1;
             nativeAudioConnect.call(entry.policyGain, context.destination);
             audioOutputEntries.set(context, entry);
+            if (typeof context.createAnalyser === 'function') {
+              entry.meter = context.createAnalyser();
+              entry.meter.fftSize = 512;
+              entry.samples = new Float32Array(entry.meter.fftSize);
+              // A side branch leaves the destination signal and channel layout unchanged.
+              nativeAudioConnect.call(entry.policyGain, entry.meter);
+              context.addEventListener('statechange', function() {
+                if (context.state === 'closed') { removeAudioEntry(entry); }
+                sampleOutput();
+              });
+              sampleOutput();
+            }
           } catch (error) { report(error); }
         }
 
@@ -546,8 +628,12 @@ enum WebHardPauseJS {
       }
 
       function allMediaElements() {
-        if (!document.querySelectorAll) { return []; }
-        return Array.prototype.slice.call(document.querySelectorAll('video, audio'));
+        var elements = new Set(playingMedia);
+        if (mediaToResume) { mediaToResume.forEach(function(el){ elements.add(el); }); }
+        if (document.querySelectorAll) {
+          Array.prototype.forEach.call(document.querySelectorAll('video, audio'), function(el){ elements.add(el); });
+        }
+        return Array.from(elements);
       }
 
       function pauseMediaElements() {
@@ -623,6 +709,7 @@ enum WebHardPauseJS {
             safely(resumeSchedulers);
             safely(postStateToChildren);
           }
+          safely(sampleOutput);
         }
       };
 

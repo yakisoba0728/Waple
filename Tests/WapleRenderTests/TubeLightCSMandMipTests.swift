@@ -316,8 +316,8 @@ final class TubeLightCSMandMipTests: XCTestCase {
             separatedBy: "constexpr sampler s(filter::linear, mip_filter::linear,").count - 1, 6,
             "QuadShaders 6곳(f_main/f_main_premul/f_compose/f_blend/f_refract/f_lit)")
         XCTAssertEqual(Mesh3DShaders.source.components(
-            separatedBy: "constexpr sampler s(filter::linear, mip_filter::linear,").count - 1, 5,
-            "Mesh3DShaders 5곳(sf_cutout/mf_main/mf_normal/mf_refract/mf_reflect)")
+            separatedBy: "constexpr sampler s(filter::linear, mip_filter::linear,").count - 1, 6,
+            "Mesh3DShaders 6곳(sf_cutout/mf_canvas/mf_main/mf_normal/mf_refract/mf_reflect)")
         XCTAssertEqual(ParticleShaders.source.components(
             separatedBy: "constexpr sampler s(filter::linear, mip_filter::linear,").count - 1, 3,
             "ParticleShaders 3곳(pf_main/pf3d_fog/pf_refract)")

@@ -28,53 +28,7 @@ enum WallpaperBridgeJS {
       function post(message) {
         try { window.webkit.messageHandlers.waple.postMessage(message); } catch (e) {}
       }
-      function installServiceWorkerShim() {
-        function registration() {
-          return {
-            installing: null, waiting: null, active: null, scope: String(window.location.href),
-            unregister: function () { return Promise.resolve(true); },
-            update: function () { return Promise.resolve(); }
-          };
-        }
-        var serviceWorkerShim = {
-          controller: null,
-          ready: Promise.resolve(registration()),
-          register: function () { return Promise.resolve(registration()); },
-          getRegistration: function () { return Promise.resolve(registration()); },
-          getRegistrations: function () { return Promise.resolve([registration()]); },
-          addEventListener: function () {},
-          removeEventListener: function () {},
-          dispatchEvent: function () { return true; }
-        };
-        try {
-          Object.defineProperty(window.navigator, 'serviceWorker', {
-            value: serviceWorkerShim, writable: false, configurable: true
-          });
-        } catch (e) {
-          try { window.navigator.serviceWorker = serviceWorkerShim; } catch (_) {}
-        }
-      }
-      installServiceWorkerShim();
-      // WE 가 CEF `OnContextCreated`(webwallpaper64.exe 0x140013280–0x1400143f7)에서
-      // **document-start 에 무조건** 전역으로 심는 것들. 없으면 페이지가 그냥 죽는다
-      // (`ReferenceError` 는 스크립트 하나를 통째로 중단시킨다) — 그래서 도달 수와 무관하게
-      // 존재 자체가 규약이다. 등록 순서·이름은 원본 그대로.
-      //
-      //  · wallpaperGetUtilities (0x140013d73) — 0x140015376 이 만드는 반환 객체는
-      //    `isScreensaver`(0x1400154c5)·`isWallpaper`(0x140015604) **두 함수**뿐이다
-      //    (`CreateFunction` → `SetValue`; 값이 아니라 함수다).
-      //    Waple 은 스크린세이버 모드가 없으므로 isScreensaver 는 항상 false 다.
-      //  · wallpaperOnVideoEnded (0x140014097) — WE 가 동영상 벽지용으로 생성하는 래퍼
-      //    HTML 이 `v.onended` 에서 부른다(주입 원문 @0x1198f0). 페이지가 직접 부르는 일도
-      //    있어 전역이 존재해야 한다. Waple 의 동영상 폴백은 `VideoFallbackHTML` 이 같은
-      //    래퍼를 생성한다.
-      //  · wallpaperRequestTakeScreenshotResponse (0x140014226) — **페이지 → 네이티브** 방향의
-      //    응답 창구다. 네이티브가 먼저 `window.__wpxTakeSnapshot()`(0x140011d99)을 실행해야
-      //    발생하는데, 그 캡처는 `navigator.mediaDevices.getDisplayMedia({displaySurface:
-      //    "browser"})` 로 구현돼 있다(주입 원문 @0x11a1c0 이후). WKWebView 는 화면 캡처
-      //    getDisplayMedia 를 제공하지 않으므로(카메라/마이크만) 이 경로는 재현 불가 —
-      //    자세한 이유는 docs/re/web-wallpaper-bridge.md. 전역은 인자를 받고 버리는 스텁으로
-      //    둔다(호출이 예외로 번지지 않게).
+      \#(WallpaperWorkerJS.source)
       defineFixed('wallpaperGetUtilities', function () {
         return {
           isScreensaver: function () { return false; },

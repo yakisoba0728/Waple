@@ -51,6 +51,7 @@ enum Mesh3DShaders {
         float3 worldBitangent;
         float3 worldPos;
         float3 worldNormal;
+        float4 color;
     };
     struct ShadowVOut {
         float4 pos [[position]];
@@ -72,6 +73,7 @@ enum Mesh3DShaders {
         float4 world = u.model * float4(localPos, 1.0);
         VOut o;
         o.pos = u.mvp * float4(localPos, 1.0);
+        o.color = stride == 18u ? float4(vtx[b+14], vtx[b+15], vtx[b+16], vtx[b+17]) : float4(1.0);
         o.worldPos = world.xyz;
         o.worldNormal = normalizedOr((u.normalMatrix * float4(localNormal, 0.0)).xyz,
                                      normalizedOr(localNormal, float3(0.0, 0.0, 1.0)));
@@ -123,6 +125,7 @@ enum Mesh3DShaders {
         float4 world = u.model * float4(skinnedPos, 1.0);
         VOut o;
         o.pos = u.mvp * float4(skinnedPos, 1.0);
+        o.color = float4(1.0);
         o.worldPos = world.xyz;
         o.worldNormal = normalizedOr((u.normalMatrix * float4(skinnedNormal, 0.0)).xyz,
                                      normalizedOr(skinnedNormal, float3(0.0, 0.0, 1.0)));
@@ -174,12 +177,25 @@ enum Mesh3DShaders {
         return o;
     }
 
+    // generic4.frag applies the derivative correction before hardware coverage.
+    // Single-sample and shadow paths use the discard threshold of the GLSL variant.
+    inline float meshCoverage(float alpha, constant MeshU& u) {
+        if (u.material.z <= 0.0) return alpha;
+        float a = saturate((alpha - u.material.z) / max(fwidth(alpha), 0.0001) + 0.5);
+        if (u.extra.w == 0.0 && a < 0.5) discard_fragment();
+        return a;
+    }
+
+    inline float4 meshOutput(float3 rgb, float alpha, constant MeshU& u) {
+        return float4((u.material.z > 0.0 && u.extra.w > 0.0) ? rgb : rgb * alpha, alpha);
+    }
+
     fragment void sf_cutout(ShadowVOut in [[stage_in]],
                             texture2d<float> tex [[texture(0)]],
                             constant MeshU& u [[buffer(1)]]) {
         constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);
         float alpha = tex.sample(s, in.uv).a * u.tint.a;
-        if (alpha < u.material.z) discard_fragment();
+        meshCoverage(alpha, u);
     }
 
     inline float finiteLightFalloff(float distance, float radius, float exponent) {
@@ -578,6 +594,15 @@ enum Mesh3DShaders {
         return color * u.extra.x;
     }
 
+    fragment float4 mf_canvas(VOut in [[stage_in]],
+                              texture2d<float> tex [[texture(0)]],
+                              constant MeshU& u [[buffer(1)]]) {
+        constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);
+        float4 sampled = tex.sample(s, in.uv) * u.tint * in.color;
+        sampled.a = meshCoverage(sampled.a, u);
+        return meshOutput(sampled.rgb * u.extra.x, sampled.a, u);
+    }
+
     fragment float4 mf_main(VOut in [[stage_in]],
                             texture2d<float> tex [[texture(0)]],
                             depth2d_array<float> shadowAtlas [[texture(1)]],
@@ -589,8 +614,18 @@ enum Mesh3DShaders {
         constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);
         // gradient_toon_smooth 는 clampuvs 자산(F274 실측) — 램프 끝(NL≈0/1)에서 wrap 대신 edge 고정.
         constexpr sampler gradientSampler(filter::linear, address::clamp_to_edge);
-        float4 sampled = tex.sample(s, in.uv) * u.tint;
-        if (u.material.z > 0.0 && sampled.a < u.material.z) discard_fragment();
+        float4 sampled = tex.sample(s, in.uv);
+        if (u.extra.z > 0.0) {
+            // font.frag ScreenPxRange. Perspective and nonuniform scale change both derivatives.
+            float2 dx = dfdx(in.uv), dy = dfdy(in.uv);
+            float2 screen = rsqrt(max(dx * dx + dy * dy, float2(1e-12)));
+            float2 unit = u.extra.z / float2(tex.get_width(), tex.get_height());
+            float scale = max(0.5 * dot(unit, screen), 1.0);
+            float distance = max(min(sampled.r, sampled.g), min(max(sampled.r, sampled.g), sampled.b)) - 0.5;
+            sampled = float4(1.0, 1.0, 1.0, saturate(scale * distance + 0.5));
+        }
+        sampled *= u.tint * in.color;
+        sampled.a = meshCoverage(sampled.a, u);
         float mode = u.material.w;
         // F662: specularTint.w(미사용 채널 재활용) = fog 모드(0 비적용/1 rgb/2 rgb+alpha additive).
         float fogMode = u.specularTint.w;
@@ -600,7 +635,7 @@ enum Mesh3DShaders {
             float alpha = sampled.a;
             rgb = applyHDRBrightness(rgb, u);
             applySceneFog(rgb, alpha, fogMode, in.worldPos, frame.cameraEye.xyz, frame);
-            return float4(rgb * alpha, alpha);
+            return meshOutput(rgb, alpha, u);
         }
 
         float3 albedo = sampled.rgb;
@@ -656,7 +691,7 @@ enum Mesh3DShaders {
         float outAlpha = sampled.a;
         lit = applyHDRBrightness(lit, u);
         applySceneFog(lit, outAlpha, fogMode, in.worldPos, frame.cameraEye.xyz, frame);
-        return float4(lit * outAlpha, outAlpha);
+        return meshOutput(lit, outAlpha, u);
     }
 
     // M3: PBR 노멀맵/마스크 지원 — 스크린공간 미분으로 TBN 근사, 노멀맵 샘플로 법선 보정,
@@ -677,8 +712,8 @@ enum Mesh3DShaders {
                               constant float4& normalParams [[buffer(5)]]) {
         constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);
         constexpr sampler gradientSampler(filter::linear, address::clamp_to_edge);
-        float4 sampled = tex.sample(s, in.uv) * u.tint;
-        if (u.material.z > 0.0 && sampled.a < u.material.z) discard_fragment();
+        float4 sampled = tex.sample(s, in.uv) * u.tint * in.color;
+        sampled.a = meshCoverage(sampled.a, u);
         float mode = u.material.w;
         float fogMode = u.specularTint.w;
         if (mode < 0.5) {
@@ -686,7 +721,7 @@ enum Mesh3DShaders {
             float alpha = sampled.a;
             rgb = applyHDRBrightness(rgb, u);
             applySceneFog(rgb, alpha, fogMode, in.worldPos, frame.cameraEye.xyz, frame);
-            return float4(rgb * alpha, alpha);
+            return meshOutput(rgb, alpha, u);
         }
 
         float3 albedo = sampled.rgb;
@@ -760,7 +795,7 @@ enum Mesh3DShaders {
         float outAlpha = sampled.a;
         lit = applyHDRBrightness(lit, u);
         applySceneFog(lit, outAlpha, fogMode, in.worldPos, frame.cameraEye.xyz, frame);
-        return float4(lit * outAlpha, outAlpha);
+        return meshOutput(lit, outAlpha, u);
     }
 
     // H4: REFRACT(스크린 굴절) 메시 — mf_main 과 동형이나 알베도 샘플 직후 씬 컬러 스냅샷(fbTex=그리기
@@ -786,8 +821,8 @@ enum Mesh3DShaders {
         constexpr sampler gradientSampler(filter::linear, address::clamp_to_edge);
         // 씬 스냅샷은 화면 경계 클램프(2D f_refract 와 동일 — repeat 면 오프셋이 가장자리에서 반대편을 샘플).
         constexpr sampler fbSampler(filter::linear, address::clamp_to_edge);
-        float4 sampled = tex.sample(s, in.uv) * u.tint;
-        if (u.material.z > 0.0 && sampled.a < u.material.z) discard_fragment();
+        float4 sampled = tex.sample(s, in.uv) * u.tint * in.color;
+        sampled.a = meshCoverage(sampled.a, u);
         // REFRACT: 노멀맵 오프셋으로 씬 스냅샷 재샘플 → 알베도에 곱(QuadShaders.f_refract 주석 참조).
         float4 nraw = normalTex.sample(s, in.uv);
         bool rg88 = refractParams.y > 0.5;
@@ -804,7 +839,7 @@ enum Mesh3DShaders {
             float alpha = sampled.a;
             rgb = applyHDRBrightness(rgb, u);
             applySceneFog(rgb, alpha, fogMode, in.worldPos, frame.cameraEye.xyz, frame);
-            return float4(rgb * alpha, alpha);
+            return meshOutput(rgb, alpha, u);
         }
 
         float3 albedo = sampled.rgb;
@@ -839,7 +874,7 @@ enum Mesh3DShaders {
         float outAlpha = sampled.a;
         lit = applyHDRBrightness(lit, u);
         applySceneFog(lit, outAlpha, fogMode, in.worldPos, frame.cameraEye.xyz, frame);
-        return float4(lit * outAlpha, outAlpha);
+        return meshOutput(lit, outAlpha, u);
     }
 
     // M6(⑥): REFLECTION(스크린공간 반사) 메시 — generic4.frag:134-165 1:1(g_Texture3=_rt_MipMappedFrameBuffer
@@ -875,8 +910,8 @@ enum Mesh3DShaders {
         // (토큰을 안 쓴 것뿐이라 "mip_filter::none 이 없다" 는 검사로는 안 잡혔다 —
         //  TubeLightCSMandMipTests 가 이 결함을 놓친 이유).
         constexpr sampler fbSampler(filter::linear, mip_filter::linear, address::clamp_to_edge);
-        float4 sampled = tex.sample(s, in.uv) * u.tint;
-        if (u.material.z > 0.0 && sampled.a < u.material.z) discard_fragment();
+        float4 sampled = tex.sample(s, in.uv) * u.tint * in.color;
+        sampled.a = meshCoverage(sampled.a, u);
 
         float3 albedo = sampled.rgb;
         // REFLECTION 은 LIGHTING 여부와 무관하게 geometric normal 이 필요(generic4.frag
@@ -942,7 +977,7 @@ enum Mesh3DShaders {
         float fogMode = u.specularTint.w;
         lit = applyHDRBrightness(lit, u);
         applySceneFog(lit, outAlpha, fogMode, in.worldPos, frame.cameraEye.xyz, frame);
-        return float4(lit * outAlpha, outAlpha);
+        return meshOutput(lit, outAlpha, u);
     }
     """
 }

@@ -349,6 +349,7 @@ public struct SceneLayer: Equatable {
 
 /// 씬 내 파티클 시스템 인스턴스. def(파티클 정의) + 씬 배치(origin/scale, 씬 픽셀 좌표).
 public struct SceneParticle: Equatable {
+    public var name: String = ""
     public let def: ParticleSystemDef
     /// 2D 정사영 경로의 로컬(부모 상대) → 월드(프로젝션 픽셀) 좌표. E1: parent 체인 합성이 파스 말미에
     /// 이 값을 덮어쓴다(레이어와 동일 규약) — 그래서 var.
@@ -362,8 +363,8 @@ public struct SceneParticle: Equatable {
     /// applyVisibilityInheritance 의 parentOf 가 파티클을 담지 못해, 부모가 파티클인 자식은
     /// 조상 탐색이 그 자리에서 끝났다(실물 3299228616: 30오브젝트가 파티클을 거치는 체인).
     public var id: Int = 0
-    /// 3D 씬 배치(camera3D 마운트 경로 전용 — 2D 정사영 경로는 origin/scale Vec2 그대로 사용).
-    /// 파티클 오브젝트의 3D 트랜스폼(전 성분)·부모 노드 id·정적 가시성. 2D 씬에선 기본값(미사용).
+    /// 저작 트랜스폼과 부모 노드. 정사영 입자도 깊이 기반 효과와 회전에 z·angles를 쓴다.
+    /// 2D의 xy는 위 origin/scale에 이미 부모 배치가 반영되어 있다.
     public var origin3D: Vec3 = Vec3(x: 0, y: 0, z: 0)
     public var scale3D: Vec3 = Vec3(x: 1, y: 1, z: 1)
     public var angles3D: Vec3 = Vec3(x: 0, y: 0, z: 0)
@@ -828,6 +829,8 @@ public struct AnimationLayer: Equatable {
 /// 3D 메시 오브젝트. 2D 레이어(image→json→puppet 인다이렉션)와 달리 `model` 키가 pkg 의
 /// `.mdl` 을 **직접** 참조한다. origin/angles/scale 은 모두 3성분(월드 좌표/오일러 라디안/축별 배율).
 public struct SceneObject3D: Equatable {
+    /// The source object participates in the planar reflection pass (default projects' grid).
+    public var reflected: Bool = false
     public var color: Vec3 = Vec3(x: 1, y: 1, z: 1)
     public var alpha: Float = 1
     public let id: Int
@@ -1254,8 +1257,7 @@ public struct SceneSound: Equatable {
     public var volumeScriptProps: String? = nil
     /// `spatialization`/`attenuation`/`mindistance`(json-keys.txt:935 A 0x0048f8d8 / :933 A 0x0048f8b8 /
     /// :928 A 0x0048f868 — 실측 3737268876 등 32오브젝트, attenuation 전건 1.0·mindistance 최빈 1.0).
-    /// 파스·보존 전용 — 실제 공간 감쇠 재생은 별도 기능(M6)이라 미소비. 기본값(false/1/1)은 비공간화
-    /// 현행 재생과 동치(무회귀).
+    /// 공간화가 켜진 경우 렌더러가 카메라 기준의 스테레오 패닝과 거리 감쇠에 사용한다.
     public var spatialization: Bool = false
     public var attenuation: Float = 1
     public var minDistance: Float = 1
@@ -1504,6 +1506,10 @@ public struct SceneObjectParallaxDescriptor: Equatable {
 }
 
 public struct SceneDocument: Equatable {
+    /// Keep the selected document's resolved fog bindings (including script and animation metadata).
+    /// A render pass must not reopen a different, conventional filename for its environment.
+    public internal(set) var fogBindings: [String: NSObject] = [:]
+
     public let projectionWidth: Int
     public let projectionHeight: Int
     /// `general.orthogonalprojection` 존재 여부. 3D 자원 로드 실패로 렌더 결과가 2D로 폴백해도
@@ -1526,6 +1532,7 @@ public struct SceneDocument: Equatable {
     /// 투영 종류와 무관한 `scene.camera` 원본 자세. WE는 정사영에서도 이 eye를 뷰와
     /// cameraparallax focus에 사용한다. `camera3D`와 분리해 2D가 원근 렌더 경로로 잘못 들어가지 않게 한다.
     public var sceneCamera: SceneCamera3D? = nil
+    public var cameraPaths: [CameraPath] = []
     /// 3D 씬 카메라 — orthogonalprojection 부재(null) + camera{eye,center,up} 시 세팅. 2D=nil.
     public var camera3D: SceneCamera3D? = nil
     /// 카메라 프로퍼티 스크립트(키: eye/center/up/fov → JS 소스). 렌더러가 per-frame 재평가(카메라 애니).
@@ -1635,7 +1642,7 @@ public struct SceneDocument: Equatable {
     /// 버퍼를 지우지 않는다(잔상 누적 = 엔진 동작 — SceneRenderer.clearEnabled 소비). 부재 시 true
     /// (무회귀). 코퍼스 실측 161/161 전건 true 저작(비활성 실물 사례 없음).
     public var clearEnabled: Bool = true
-    /// `general.camerafade`(json-keys.txt:686 A 0x0048d6c8) — 파스만(의미 미확정 — 소비 보류).
+    /// `general.camerafade`(json-keys.txt:686 A 0x0048d6c8) — 카메라 경로가 있을 때만 구간 양 끝을 덮는다.
     /// 부재 시 true(코퍼스 161/161 전건 true 저작과 동치).
     public var cameraFade: Bool = true
     /// `general.windenabled/windstrength/winddirection` + `gravitystrength/gravitydirection`
@@ -1871,6 +1878,12 @@ extension SceneDocument {
         return roots
     }
 
+    /// The first *present* entry wins, even if its contents are malformed.
+    public static func sourceJSON(package: ScenePackage, sceneFileName: String?) -> [String: Any]? {
+        let sceneCandidates: [String] = [sceneFileName, "scene.json", "gifscene.json"].compactMap { $0 }
+        return sceneCandidates.lazy.compactMap { package.data(for: $0) }.first.flatMap(AssetJSON.dictionary)
+    }
+
     /// - assets: 공유(base-assets) 리졸버 — pkg 에 없는 모델/머티리얼 JSON(models/util/solidlayer.json 등)의
     ///   폴백. WapleCore 는 순수하므로 파일 IO 는 호출자가 클로저로 주입한다(렌더러: BaseAssetsSettings 디렉터리).
     /// - userProps: 유저 속성 오버라이드(키 → 값). scene.json 의 `{"user": "키", "value": 기본}` 바인딩을
@@ -1888,9 +1901,7 @@ extension SceneDocument {
         // (`audiophile.json` `fantasticcar.json` `ricepod.json` `techno.json`, 그리고 GIF 템플릿의
         // `gifscene.json`). 워크샵 코퍼스는 전건 `scene.json` 이라 이 결함이 지금까지 안 잡혔다.
         // 호출자가 이름을 주지 않으면 종전 관례 순서로 폴백한다(무회귀).
-        let sceneCandidates: [String] = [sceneFileName, "scene.json", "gifscene.json"].compactMap { $0 }
-        guard let sceneData = sceneCandidates.compactMap({ package.data(for: $0) }).first,
-              var scene = AssetJSON.dictionary(sceneData) else {
+        guard var scene = sourceJSON(package: package, sceneFileName: sceneFileName) else {
             throw SceneDocumentError.noScene
         }
         if !userProps.isEmpty {
@@ -2123,8 +2134,10 @@ extension SceneDocument {
                                 layers: layers, particles: particles,
                                 texts: texts, camera3D: camera3D, objects3D: objects3D, lights3D: lights3D,
                                 nodes3D: nodes3D)
+        out.fogBindings = general.filter { $0.key.hasPrefix("fog") }.compactMapValues { $0 as? NSObject }
         out.orthographic = orthographic
         out.sceneCamera = sceneCamera
+        out.cameraPaths = parseCameraPaths(scene: scene, package: package, assets: resolvedAssets)
         out.cameraScripts = cameraScripts
         out.cameraObjects = cameraObjects
         out.parallaxObjects = parallaxObjects
@@ -2414,6 +2427,40 @@ extension SceneDocument {
 
     /// 투영 종류와 무관한 `scene.camera` + 프로퍼티 스크립트. 정사영 씬에서도 eye는 runtime view와
     /// parallax focus의 입력이므로 여기서 버리지 않는다. 원근 렌더 활성 여부는 호출부의 `camera3D`가 맡는다.
+    /// Camera paths are packaged JSON assets referenced by scene.camera.paths. A malformed
+    /// path cannot invalidate the camera or any other path in the same asset.
+    private static func parseCameraPaths(scene: [String: Any], package: ScenePackage,
+                                         assets: ((String) -> Data?)?) -> [CameraPath] {
+        guard let camera = scene["camera"] as? [String: Any],
+              let references = camera["paths"] as? [Any] else { return [] }
+        var result: [CameraPath] = []
+        var remaining = 8192
+        for item in references.prefix(128) {
+            guard let name = WallpaperPathSecurity.normalizedRelativePath(item as? String),
+                  let data = package.data(for: name) ?? assets?(name), data.count <= 4 * 1024 * 1024,
+                  let paths = AssetJSON.dictionary(data)?["paths"] as? [Any] else { continue }
+            for case let path as [String: Any] in paths {
+                guard remaining > 0 else { return result }
+                guard let duration = float(path["duration"]), duration.isFinite, duration > 0,
+                      let items = path["transforms"] as? [[String: Any]], !items.isEmpty,
+                      items.count <= remaining else { continue }
+                var frames: [CameraPathTransform] = []
+                for item in items {
+                    guard let ts = float(item["timestamp"]), ts.isFinite, ts >= 0,
+                          ts > (frames.last?.timestamp ?? -1),
+                          let eye = vec3(item["eye"]), let center = vec3(item["center"]),
+                          let up = vec3(item["up"]) else { break }
+                    frames.append(CameraPathTransform(timestamp: ts, eye: eye, center: center,
+                                                      up: up, zoom: float(item["zoom"]) ?? 1))
+                }
+                guard frames.count == items.count else { continue }
+                remaining -= frames.count
+                result.append(CameraPath(duration: duration, transforms: frames))
+            }
+        }
+        return result
+    }
+
     private static func parseCamera(scene: [String: Any], general: [String: Any]) -> (camera: SceneCamera3D?, scripts: [String: String]) {
         guard let camDict = scene["camera"] as? [String: Any],
               let eye = vec3(camDict["eye"]), let center = vec3(camDict["center"]),
@@ -2474,7 +2521,7 @@ extension SceneDocument {
             snd.volumeScript = sc
             if let j = Self.scriptPropsJSON(bind["scriptproperties"]) { snd.volumeScriptProps = j }
         }
-        // 공간화 키(json-keys.txt:935/933/928 — 실측 3737268876 등 32오브젝트) — 파스만(필드 주석 참조).
+        // 공간화 키(json-keys.txt:935/933/928 — 실측 3737268876 등 32오브젝트).
         snd.spatialization = weBool(obj["spatialization"])
         snd.attenuation = float(obj["attenuation"]) ?? 1
         snd.minDistance = float(obj["mindistance"]) ?? 1
@@ -2854,6 +2901,7 @@ extension SceneDocument {
         o.propertyAnimations = propertyAnimations(obj, keys: ["origin", "angles", "scale", "visible", "alpha", "color"])
         o.propertyScriptProps = propertyScriptProps(obj, keys: ["origin", "angles", "scale", "visible", "alpha", "color"])
         o.initialVisible = weBool(obj["visible"], true)
+        o.reflected = weBool(obj["reflected"])
         o.animation = parseAnimationLayers(obj["animationlayers"])
         o.animationLayers = parseAllAnimationLayers(obj["animationlayers"])
         // F696: 명시 렌더 의존 id 목록(레이어 경로와 동형 — 소비는 렌더러 책임).
@@ -3526,11 +3574,12 @@ extension SceneDocument {
         var p = SceneParticle(def: def,
                               origin: vec2(obj["origin"]) ?? Vec2(x: 0, y: 0),
                               scale: vec2(obj["scale"]) ?? Vec2(x: 1, y: 1))
-        // 3D 마운트용 전-성분 트랜스폼/부모/가시성(2D 경로는 위 Vec2 만 사용 — 무영향).
+        // 3D 마운트와 정사영 입자의 깊이·회전용 원본 트랜스폼.
         p.origin3D = vec3(obj["origin"]) ?? Vec3(x: 0, y: 0, z: 0)
         p.scale3D = vec3(obj["scale"]) ?? Vec3(x: 1, y: 1, z: 1)
         p.angles3D = vec3(obj["angles"]) ?? Vec3(x: 0, y: 0, z: 0)
         p.instanceOverrideAnimations = overrideAnims   // K: {animation} 병행 캡처(particleInstanceOverride 주석)
+        p.name = obj["name"] as? String ?? ""
         p.id = intVal(obj["id"]) ?? 0   // 부모 체인 룩업 키(SceneParticle.id 주석 참조)
         p.parent = intVal(obj["parent"])
         p.visible = initialVisible
@@ -4082,6 +4131,13 @@ extension SceneDocument {
         var refractAmount: Float = 0.05
     }
 
+    static func particleShader(_ pass: [String: Any], userProps: [String: Any]) -> ParticleMaterial.Shader? {
+        guard let name = WallpaperPathSecurity.normalizedRelativePath(pass["shader"] as? String) else { return nil }
+        let parsed = parseMaterialPassProperties(pass, userProps: userProps)
+        return .init(name: name, combos: parsed.materialCombos, constants: parsed.materialConstants,
+                     textures: parsed.materialTextureNames)
+    }
+
     /// 머티리얼 패스(passes[0]) 딕셔너리에서 렌더 속성·콤보·상수·텍스처를 추출하는 순수 계산.
     /// parseLayer 에서 분리 — 타입체커 식 깊이 분산 목적(기능 동치, 2026-07-31).
     private static func parseMaterialPassProperties(
@@ -4313,7 +4369,7 @@ extension SceneDocument {
         // 미저작 기본 95.0 = 씬 생성자 `0x140186d67`(`scene+0x144` ← `0x42be0000`).
         out.perspectiveOverrideFov = float(general["perspectiveoverridefov"]) ?? 95
         // clearenabled/camerafade(json-keys.txt:667/686) — clearenabled=false 는 acc 미클리어(잔상)라
-        // 렌더러가 소비(SceneRenderer.clearEnabled). camerafade 는 의미 미확정이라 파스만(소비 보류).
+        // 렌더러가 소비(SceneRenderer.clearEnabled). camerafade 는 CameraMotion.fadeOverlayAlpha에서 사용한다.
         out.clearEnabled = weBool(general["clearenabled"], true)   // bit5 기본 true — 태그 5 아니면 유지
         out.cameraFade = weBool(general["camerafade"], true)       // bit2 기본 true
         // wind/gravity(json-keys.txt:696-700) — 소비자 의미론 미확정, 파스·보존 전용(필드 주석 참조).

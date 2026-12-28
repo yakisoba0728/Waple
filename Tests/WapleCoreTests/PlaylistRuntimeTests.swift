@@ -32,6 +32,28 @@ final class PlaylistRuntimeTests: XCTestCase {
         return r
     }
 
+    func testIntroReconfigurationPreservesElapsedAndDoesNotRearmOnReenable() {
+        var settings = PlaylistSettings(delayMinutes: 0.01, order: .sorted, beginFirst: true, playIntro: true)
+        let list = items(3)
+        var r = runtime(settings, items: list, screens: ["A", "B"])
+        _ = r.begin()
+        _ = r.tick(deltaSeconds: 0.5, isPaused: false, now: noon, isVideo: { _ in true })
+        settings.playIntro = false
+        r.apply(settings: settings, items: list, screenKey: "A")
+        XCTAssertEqual(r.scheduler(for: "A")?.introShowing, false)
+        XCTAssertEqual(elapsed(r, "A"), 0.5)
+        XCTAssertEqual(r.scheduler(for: "B")?.introShowing, true)
+        XCTAssertEqual(r.tick(deltaSeconds: 0.2, isPaused: false, now: noon, isVideo: { _ in true }), ["A"])
+        XCTAssertEqual(r.nextCandidate(screenKey: "A", now: noon), 1)
+        settings.playIntro = true
+        r.apply(settings: settings, items: list, screenKey: "A")
+        XCTAssertEqual(r.scheduler(for: "A")?.introShowing, false)
+        settings.mode = .dayOfWeek
+        r.apply(settings: settings, items: list)
+        XCTAssertEqual(r.scheduler(for: "B")?.introShowing, false)
+        XCTAssertFalse(r.shouldAdvanceOnVideoEnd(screenKey: "B"))
+    }
+
     // MARK: - ① 누적은 판정 앞이고, 세 관문은 누적 앞이다
 
     func testAccumulatesElapsedMirrorsTheThreeGatesBeforeAddss() {

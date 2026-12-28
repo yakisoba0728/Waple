@@ -79,6 +79,10 @@ public struct TranslatedShader: Equatable {
     public let fragmentTextureSlots: [Int]
     public let textureSlots: [Int]         // 선언된 g_TextureN 의 N 들(오름차순)
     public let usesAudio: Bool
+    public let usesTime: Bool
+    /// A projected effect receives a pixel-space quad. A shader writing clip
+    /// positions directly still receives the normalized full-screen quad.
+    public let usesVertexProjection: Bool
     /// F-X4: 샘플러 주석의 `"default":"경로"`(문자열) — 씬/머티리얼이 슬롯을 지정하지 않을 때의 텍스처
     /// 폴백(WE 관례: util/noise, _rt_FullFrameBuffer 등). 슬롯 → 경로 문자열.
     public let textureDefaults: [Int: String]
@@ -92,6 +96,10 @@ public struct TranslatedShader: Equatable {
 
 /// WE GLSL(방언) → MSL 소스-투-소스 변환기. 실패 시 nil(→ 손-포팅 폴백).
 public enum GLSLTranslator {
+    // The final vertex body includes arguments captured by reachable helpers.
+    // A declaration alone (or a disabled #if branch) must not change the quad.
+    private static let vertexProjectionExpression = "eng.mvp"
+
     // MARK: - 정점 attribute 화이트리스트 (docs/re/shader-uniforms.md §7.6)
 
     /// `VIn` 에 실을 수 있는 attribute 와 그 `[[attribute(n)]]` 슬롯.
@@ -765,6 +773,8 @@ public enum GLSLTranslator {
         return TranslatedShader(msl: msl, materialParams: materials, engineParams: engineParams,
                                 textureKinds: textureKinds, vertexTextureSlots: vertexTextureSlots,
                                 fragmentTextureSlots: fragmentTextureSlots, textureSlots: textures, usesAudio: usesAudio,
+                                usesTime: bodyIds.contains("g_Time") || bodyIds.contains("g_Frametime"),
+                                usesVertexProjection: vertBody.contains(vertexProjectionExpression),
                                 textureDefaults: textureDefaults, vertexAttributes: vertexAttributes)
     }
 
@@ -1802,7 +1812,9 @@ public enum GLSLTranslator {
         // aspect(w/h) 로 반사 오프셋을 스케일하는 소비처를 추가했을 수 있음 — 이 규약은 아직 한 곳에
         // 고정 문서화되지 않았으니 g_Screen 을 건드리는 다음 변경 전에 실제 소비처를 재확인할 것.
         if name == "g_Screen" { return "float3(eng.texRes[0].xy, eng.texRes[0].x / eng.texRes[0].y)" }
-        if name == "g_ModelViewProjectionMatrix" || name == "g_EffectModelViewProjectionMatrix" { return "eng.mvp" }
+        if name == "g_ModelViewProjectionMatrix" || name == "g_EffectModelViewProjectionMatrix" {
+            return vertexProjectionExpression
+        }
         // 레이어 모델/기타 행렬(...Matrix / ...MatrixInverse 등): 효과 쿼드 기준 항등이 정답
         // (레이어 회전·스케일은 v1 미반영 — 무회전 레이어 정확. 항등의 역/역전치도 항등).
         // BK/G7: **선언 타입이 mat3 면 float3x3(1.0)** — 위 engineDeclaredTypes 주석의 9쌍 참조.

@@ -186,6 +186,13 @@ enum SceneScriptRuntime {
         return Object.create(null);
       };
       var slots = [];
+      var retiredSlots = [];
+      function live(layer) {
+        return layer && !layer.__wapleDestroyed && slots[layer.__wapleSlot] === layer;
+      }
+      function layerCommand(operation, layer, args) {
+        if (live(layer)) { command(operation, layer.__wapleSlot, args); }
+      }
       var commands = [];
       var commandCharacters = 0;
       var nextAnimationID = 1000000;
@@ -220,7 +227,7 @@ enum SceneScriptRuntime {
           var args = { action: action, selector: selector };
           if (typeof layerID === 'number') { args.layerID = layerID; }
           if (value !== undefined) { args.value = value; }
-          command(operation, layer.__wapleSlot, args);
+          layerCommand(operation, layer, args);
           return result;
         }
         ['duration', 'frameCount', 'fps', 'name', 'rate', 'blend', 'visible', 'loop'].forEach(function(key) {
@@ -284,7 +291,7 @@ enum SceneScriptRuntime {
           if (nextAnimationID >= 1004096) { throw new Error('SceneScript animation layer budget exceeded'); }
           var id = nextAnimationID++;
           var selector = typeof animation === 'string' ? animation : animation.name;
-          command('animation', layer.__wapleSlot, { action: 'create', layerID: id, animation: animation, configuration: config || {}, once: !!once });
+          layerCommand('animation', layer, { action: 'create', layerID: id, animation: animation, configuration: config || {}, once: !!once });
           return animationHandle(selector, id);
         }
         layer.createAnimationLayer = function(animation, config) { return createAnimation(animation, config, false); };
@@ -295,7 +302,7 @@ enum SceneScriptRuntime {
           var index = listIndex(list, selector);
           var id = value && typeof value === 'object' ? value.__wapleLayerID : (index >= 0 ? list[index].id : undefined);
           if (typeof id !== 'number' && index < 0) { return false; }
-          command('animation', layer.__wapleSlot, { action: 'destroy', selector: selector, layerID: id });
+          layerCommand('animation', layer, { action: 'destroy', selector: selector, layerID: id });
           return true;
         };
         layer.getTextureAnimation = function() {
@@ -322,20 +329,20 @@ enum SceneScriptRuntime {
           var method = key === 'Transform' ? 'setBoneTransform' : 'set' + key.slice(0, 5) + 'Bone' + key.slice(5);
           layer[method] = function(bone, value) {
             if (listIndex(runtime(layer, 'bones'), bone) < 0) { return; }
-            command('bone', layer.__wapleSlot, { action: 'set' + key, selector: bone, value: value && value.m ? value.m : value });
+            layerCommand('bone', layer, { action: 'set' + key, selector: bone, value: value && value.m ? value.m : value });
           };
         });
         layer.applyBonePhysicsImpulse = function(bone, directional, angular) {
-          command('bone', layer.__wapleSlot, { action: 'impulse', selector: bone, directional: directional, angular: angular });
+          layerCommand('bone', layer, { action: 'impulse', selector: bone, directional: directional, angular: angular });
         };
-        layer.resetBonePhysicsSimulation = function(bone) { command('bone', layer.__wapleSlot, { action: 'resetPhysics', selector: bone }); };
+        layer.resetBonePhysicsSimulation = function(bone) { layerCommand('bone', layer, { action: 'resetPhysics', selector: bone }); };
         layer.getBlendShapeIndex = function(name) { return listIndex(runtime(layer, 'blendShapes'), name); };
         layer.getBlendShapeWeight = function(value) {
           var list = runtime(layer, 'blendShapes') || [], index = listIndex(list, value);
           return index < 0 ? undefined : list[index].weight;
         };
         layer.setBlendShapeWeight = function(value, weight) {
-          if (listIndex(runtime(layer, 'blendShapes'), value) >= 0) { command('morph', layer.__wapleSlot, { action: 'setWeight', selector: value, value: Number(weight) }); }
+          if (listIndex(runtime(layer, 'blendShapes'), value) >= 0) { layerCommand('morph', layer, { action: 'setWeight', selector: value, value: Number(weight) }); }
         };
         layer.getAttachmentIndex = function(name) { return listIndex(runtime(layer, 'attachments'), name); };
         layer.getAttachmentMatrix = function(value) {
@@ -345,7 +352,7 @@ enum SceneScriptRuntime {
         layer.getAttachmentOrigin = function(value) { var matrix = layer.getAttachmentMatrix(value); return matrix ? matrix.translation() : undefined; };
         layer.getAttachmentAngles = function(value) { var matrix = layer.getAttachmentMatrix(value); return matrix ? matrix.extractEuler() : undefined; };
         function notifyTransform() {
-          command('setProperty', layer.__wapleSlot, {property:'transforms',value:{origin:layer.origin,angles:layer.angles,scale:layer.scale}});
+          layerCommand('setProperty', layer, {property:'transforms',value:{origin:layer.origin,angles:layer.angles,scale:layer.scale}});
         }
         layer.rotateObjectSpace = function(angles) {
           layer.angles = Mat4.fromEuler(layer.angles).multiply(Mat4.fromEuler(vector(angles))).extractEuler();
@@ -364,6 +371,7 @@ enum SceneScriptRuntime {
         layer.lookAt = function(center, up) { lookAt(center, up, false); };
         layer.lookAtYaw = function(center, up) { lookAt(center, up, true); };
         layer.setParent = function(value, attachment, adjustTransforms) {
+          if (!live(layer)) { return; }
           if (typeof attachment === 'boolean') { adjustTransforms = attachment; attachment = undefined; }
           var parent = value === undefined ? null : resolve(value);
           if (value !== undefined && !parent) { return; }
@@ -380,52 +388,83 @@ enum SceneScriptRuntime {
               layer.origin = parts.translation; layer.angles = parts.rotation; layer.scale = parts.scale;
             }
           }
-          command('reparent', layer.__wapleSlot, { parentSlot: parent ? parent.__wapleSlot : -1, attachment: attachment, adjustTransforms: !!adjustTransforms,
+          layerCommand('reparent', layer, { parentSlot: parent ? parent.__wapleSlot : -1, attachment: attachment, adjustTransforms: !!adjustTransforms,
             transforms:{origin:layer.origin,angles:layer.angles,scale:layer.scale} });
         };
         layer.getChildren = function() { return slots.filter(function(child) { return child.parent === layer && !child.__wapleDestroyed; }); };
         layer.addChild = function(child) { if (child && typeof child.setParent === 'function') { child.setParent(layer); } return layer; };
         layer.__wapleHandles = handles;
       }
-      function bind(layer) {
+      function bind(layer, dynamic) {
         if (typeof layer.__wapleSlot !== 'number' || slots[layer.__wapleSlot] !== layer) {
-          if (slots.length >= maxLayers) { throw new Error('SceneScript layer budget exceeded'); }
-          Object.defineProperty(layer, '__wapleSlot', { value: slots.length, configurable: true });
-          slots.push(layer);
+          var slot = dynamic && retiredSlots.length ? retiredSlots.pop() : slots.length;
+          if (slot >= maxLayers) { throw new Error('SceneScript layer budget exceeded'); }
+          Object.defineProperty(layer, '__wapleSlot', { value: slot, configurable: true });
+          if (dynamic) { Object.defineProperty(layer, '__wapleDynamic', {value: true}); }
+          slots[slot] = layer;
           installLayer(layer);
+          if (layer.__wapleIsParticle) { installParticle(layer); }
         }
         return layer;
       }
+      function retire(layer) {
+        layer.__wapleDestroyed = true;
+        layer.visible = false;
+        if (layer.parent && layer.parent.children) {
+          layer.parent.children = layer.parent.children.filter(function(child) { return child !== layer; });
+        }
+        layer.parent = null;
+        layer.getChildren().forEach(function(child) { child.parent = null; });
+        layer.children = [];
+        // Authored descriptors have permanent indices. Only script-created layers can be recycled.
+        if (!layer.__wapleDynamic) { return; }
+        var index = thisScene.layers.indexOf(layer);
+        if (index !== -1) { thisScene.layers.splice(index, 1); }
+        delete slots[layer.__wapleSlot];
+        retiredSlots.push(layer.__wapleSlot);
+      }
       function resolve(value) {
-        if (typeof value === 'number') { return thisScene.layers[value] || null; }
+        if (typeof value === 'number') { value = thisScene.layers[value]; }
         if (typeof value === 'string') {
           for (var i = 0; i < thisScene.layers.length; ++i) {
-            if (thisScene.layers[i].name === value || String(thisScene.layers[i].__wapleId) === value) {
+            if (live(thisScene.layers[i]) &&
+                (thisScene.layers[i].name === value || String(thisScene.layers[i].__wapleId) === value)) {
               return thisScene.layers[i];
             }
           }
           return null;
         }
-        return value && slots.indexOf(value) >= 0 ? value : null;
+        return live(value) ? value : null;
       }
       function clone(value) { return JSON.parse(JSON.stringify(value)); }
+      function installParticle(layer) {
+        function send(action, count) {
+          if (layer.__wapleDestroyed || slots[layer.__wapleSlot] !== layer) { return; }
+          layerCommand('particle', layer, {action:action, count:count});
+          if (action !== 'emit') { layer.__waplePlaying = action === 'play'; }
+          var state = runtime(layer, 'particle');
+          if (state && action !== 'pause') { state.playing = action !== 'stop'; }
+        }
+        layer.play = function() { send('play'); return layer; };
+        layer.pause = function() { send('pause'); return layer; };
+        layer.stop = function() { send('stop'); return layer; };
+        layer.isPlaying = function() { var state=runtime(layer,'particle');return state ? !!state.playing : layer.__waplePlaying; };
+        layer.getParticleSystem = function() { return layer; };
+        layer.emitParticles = function(count) {
+          if (count === undefined) { count = 1; }
+          if (Number.isFinite(count) && count >= 1) { send('emit', Math.min(65536, Math.floor(count))); }
+        };
+      }
       var detachedLayer = __wapleDetachedLayer;
       __wapleDetachedLayer = function(name) {
         var layer = detachedLayer(name);
         layer.__wapleIsParticle = true;
-        bind(layer);
-        layer.play = function() { layer.__waplePlaying = true; command('particle',layer.__wapleSlot,{action:'play'}); return layer; };
-        layer.pause = function() { layer.__waplePlaying = false; command('particle',layer.__wapleSlot,{action:'pause'}); return layer; };
-        layer.stop = function() { layer.__waplePlaying = false; command('particle',layer.__wapleSlot,{action:'stop'}); return layer; };
-        layer.isPlaying = function() { var state=runtime(layer,'particle');return state ? !!state.playing : layer.__waplePlaying; };
-        layer.getParticleSystem = function() { return layer; };
-        layer.emitParticles = function(count) { command('particle',layer.__wapleSlot,{action:'emit',count:count}); };
-        return layer;
+        return bind(layer);
       };
       var setLayers = __setSceneLayers;
       __setSceneLayers = function (descriptors) {
         setLayers(descriptors);
-        slots = [];
+        slots = []; retiredSlots = [];
         for (var i = 0; i < thisScene.layers.length; ++i) { bind(thisScene.layers[i]); }
       };
       var appendLayers = __appendSceneLayers;
@@ -433,7 +472,7 @@ enum SceneScriptRuntime {
         var retained = replacePlaceholder ? thisScene.layers.filter(function(layer) { return layer !== __scenePlaceholderLayer; }) : [];
         var previousSlots = retained.map(function(layer) { return layer.__wapleSlot; });
         var start = appendLayers(descriptors, replacePlaceholder);
-        if (replacePlaceholder) { slots = []; }
+        if (replacePlaceholder) { slots = []; retiredSlots = []; }
         for (var i = 0; i < thisScene.layers.length; ++i) { bind(thisScene.layers[i]); }
         // Removing the synthetic placeholder also shifts pre-registration create commands.
         if (replacePlaceholder) {
@@ -462,16 +501,23 @@ enum SceneScriptRuntime {
         return resolve(name) || thisLayer;
       };
       thisScene.createLayer = function (configuration) {
-        if (configuration && configuration.__wapleGeometryID) { configuration = {model:{__wapleGeometryID:configuration.__wapleGeometryID}}; }
+        var model = registeredModel(configuration);
+        if (model) { configuration = {model:model}; }
+        else if (configuration && (model = registeredModel(configuration.model))) {
+          configuration = Object.assign({}, configuration, {model:model});
+        }
         if (configuration && configuration.__wapleAsset) { configuration = {asset: configuration.__wapleAsset}; }
         if (typeof configuration === 'string') { configuration = { name: configuration, asset: configuration }; }
         if (!configuration || typeof configuration !== 'object') { throw new Error('Invalid layer configuration'); }
-        var layer = bind(__makeLayer());
+        var layer = __makeLayer();
         __wapleApplyLayerConfig(layer, configuration);
         layer.name = String(configuration.name || '');
         layer.__wapleInitialConfig = clone(configuration);
+        if (configuration.particle) { layer.__wapleIsParticle = true; }
+        bind(layer, true);
+        try { layerCommand('create', layer, { configuration: configuration }); }
+        catch (error) { retire(layer); throw error; }
         this.layers.push(layer);
-        command('create', layer.__wapleSlot, { configuration: configuration });
         return layer;
       };
       thisScene.sortLayer = function (value, index) {
@@ -482,15 +528,14 @@ enum SceneScriptRuntime {
         var next = Math.max(0, Math.min(this.layers.length, Math.floor(index)));
         this.layers.splice(next, 0, layer);
         layer.__wapleSortIndex = Math.floor(index);
-        command('sort', layer.__wapleSlot, { index: next });
+        layerCommand('sort', layer, { index: next });
         return true;
       };
       thisScene.destroyLayer = function (value) {
         var layer = resolve(value);
         if (!layer || layer.__wapleDestroyed) { return false; }
-        layer.__wapleDestroyed = true;
-        layer.visible = false;
-        command('destroy', layer.__wapleSlot);
+        layerCommand('destroy', layer);
+        retire(layer);
         return true;
       };
       thisScene.getInitialLayerConfig = function (value) {
@@ -498,43 +543,145 @@ enum SceneScriptRuntime {
         if (!layer) { return null; }
         return clone(layer.__wapleInitialConfig || {});
       };
-      var nextGeometryID = 1;
+      var nextGeometryID = 1, liveGeometryCount = 0;
       var geometryHandles = Object.create(null);
-      function geometryJSON(value) {
-        if (value === null) { return null; }
-        if (ArrayBuffer.isView(value)) { return Array.prototype.slice.call(value); }
-        if (Array.isArray(value)) { return value.map(geometryJSON); }
-        if (value && typeof value === 'object') {
-          var out = {};
-          Object.keys(value).forEach(function(key) { if (typeof value[key] !== 'function') { out[key] = geometryJSON(value[key]); } });
-          return out;
+      var geometryToken = '__waple_model_data:';
+      __wapleGeometryState = function(slot) {
+        var layer = slots[slot];
+        if (!live(layer)) { return null; }
+        for (var p=layer, i=0; p && i<32; ++i,p=p.parent) { if (!p.visible) { return null; } }
+        var c = layer.color || new Vec3(1);
+        return layer.getTransformMatrix().m.concat([c.x,c.y,c.z,layer.alpha]);
+      };
+      function registeredModel(value) {
+        if (typeof value === 'string' && value.indexOf(geometryToken) === 0) {
+          var registered = geometryHandles[value.slice(geometryToken.length)];
+          if (!registered) { throw new Error('Model data has been destroyed'); }
+          return registered;
         }
-        if (typeof value === 'number' && !isFinite(value)) { throw new Error('Model data must contain finite numbers'); }
+        if (!value || !value.__wapleGeometryID) { return null; }
+        if (geometryHandles[value.__wapleGeometryID] !== value) { throw new Error('Invalid or destroyed model data'); }
         return value;
       }
+      function modelShapes(previous, change, applying) {
+        var patches = Array.isArray(change) ? change : [change];
+        if (!patches.length || patches.length > 256 || (applying && patches.length > previous.length)) {
+          throw new Error('Invalid model shape count');
+        }
+        // Keep only shape metadata in JS. The GPU owns the last committed data. Validate all
+        // patches before queuing any of them so an exception cannot half-apply an update.
+        var metadata = previous.slice(), payload = [], elements = 0;
+        var fields = ['position', 'normal', 'tangentSigned', 'uv', 'color'];
+        var widths = [3, 3, 4, 2, 4];
+        for (var i=0; i<patches.length; ++i) {
+          var patch = patches[i], old = previous[i];
+          if (patch === null && old && !applying) { metadata[i] = null; payload.push(null); continue; }
+          if (!patch || typeof patch !== 'object') { throw new Error('Invalid shape'); }
+          var shape = Object.assign({}, old || {}), out = {};
+          if (applying && ['vertexFormat','material','isVertexBufferDynamic','isIndexBufferDynamic'].some(
+              function(key) { return key in patch; })) { throw new Error('applyData cannot change the model layout or material'); }
+          if ('vertexFormat' in patch) {
+            var format = patch.vertexFormat;
+            if (!Array.isArray(format) || format[0] !== 'position' || format.length > fields.length) {
+              throw new Error('Invalid vertex format');
+            }
+            var last = -1, stride = 0;
+            for (var f=0; f<format.length; ++f) {
+              var field = fields.indexOf(format[f]);
+              if (field <= last) { throw new Error('Incorrect vertex format order'); }
+              last = field; stride += widths[field];
+            }
+            shape.stride = stride;
+            out.vertexFormat = format.slice();
+          }
+          if (!shape.stride) { throw new Error('Missing vertex format'); }
+          if ('material' in patch) {
+            if (!patch.material || typeof patch.material.__wapleAsset !== 'string') { throw new Error('Invalid material'); }
+            out.material = {__wapleAsset:patch.material.__wapleAsset};
+          }
+          ['isVertexBufferDynamic','isIndexBufferDynamic'].forEach(function(key) {
+            if (key in patch) { shape[key] = out[key] = !!patch[key]; }
+          });
+          if ('vertexBuffer' in patch) {
+            var vertices = patch.vertexBuffer;
+            if (!(vertices instanceof Float32Array) || !vertices.length ||
+                (applying && (!shape.isVertexBufferDynamic || vertices.length !== shape.vertexLength))) {
+              throw new Error('Invalid vertex buffer update');
+            }
+            elements += vertices.length;
+            if (elements > 1048576) { throw new Error('Model data budget exceeded'); }
+            for (var j=0; j<vertices.length; ++j) {
+              if (!Number.isFinite(vertices[j])) { throw new Error('Nonfinite vertex'); }
+            }
+            shape.vertexLength = vertices.length;
+            out.vertexBuffer = Array.prototype.slice.call(vertices);
+          }
+          if (!shape.vertexLength || shape.vertexLength % shape.stride) { throw new Error('Missing or misaligned vertex buffer'); }
+          var count = shape.vertexLength / shape.stride;
+          if ('indexBuffer' in patch) {
+            var indices = patch.indexBuffer;
+            if (indices === null && !applying) {
+              out.indexBuffer = null;
+              shape.indexLength = 0; shape.indexSize = 0; shape.maxIndex = -1;
+            } else {
+              if (!(indices instanceof Uint16Array || indices instanceof Uint32Array) || !indices.length || indices.length % 3 ||
+                  (applying && (!shape.isIndexBufferDynamic || indices.length !== shape.indexLength ||
+                                indices.BYTES_PER_ELEMENT !== shape.indexSize))) { throw new Error('Invalid index buffer update'); }
+              elements += indices.length;
+              if (elements > 1048576) { throw new Error('Model data budget exceeded'); }
+              shape.maxIndex = -1;
+              for (var k=0; k<indices.length; ++k) { shape.maxIndex = Math.max(shape.maxIndex, indices[k]); }
+              shape.indexLength = indices.length;
+              shape.indexSize = out.indexSize = indices.BYTES_PER_ELEMENT;
+              out.indexBuffer = Array.prototype.slice.call(indices);
+            }
+          }
+          if (count < 3 || (shape.indexLength ? shape.maxIndex >= count : count % 3)) { throw new Error('Invalid triangle data'); }
+          metadata[i] = shape;
+          payload.push(out);
+        }
+        return {shapes:payload, metadata:metadata.filter(Boolean)};
+      }
       thisScene.createModelData = function(configuration) {
-        if (!configuration || typeof configuration !== 'object' || nextGeometryID > 4096) { throw new Error('Invalid model data or model data budget exceeded'); }
+        if (!configuration || !Array.isArray(configuration.shapes) || liveGeometryCount >= 4096) {
+          throw new Error('Invalid model data or model data budget exceeded');
+        }
+        var initial = modelShapes([], configuration.shapes, false);
+        var metadata = initial.metadata;
         var id = nextGeometryID++;
         var handle = typeof IModelData === 'function' ? new IModelData() : {};
         Object.defineProperty(handle,'__wapleGeometryID',{value:id,enumerable:true});
-        handle.applyData = function(shapes) {
-          if (handle.__wapleDestroyed) { throw new Error('Model data has been destroyed'); }
-          command('geometry',-1,{action:'apply',geometryID:id,shapes:geometryJSON(shapes)});
-        };
+        Object.defineProperty(handle,'__modelDataToken',{value:geometryToken + id});
+        if (!handle.toConfigString) { handle.toConfigString = function() { return geometryToken + id; }; }
+        function submit(shapes, applying) {
+          if (geometryHandles[id] !== handle) { throw new Error('Model data has been destroyed'); }
+          var update = modelShapes(metadata, shapes, applying);
+          command('geometry',-1,{action:applying ? 'apply' : 'replace', geometryID:id, shapes:update.shapes});
+          metadata = update.metadata;
+        }
+        handle.applyData = function(shapes) { submit(shapes, true); };
         handle.replaceData = function(shapes) {
           if (typeof __wapleInScriptUpdate !== 'undefined' && __wapleInScriptUpdate) { throw new Error('replaceData cannot be called in update'); }
-          if (handle.__wapleDestroyed) { throw new Error('Model data has been destroyed'); }
-          command('geometry',-1,{action:'replace',geometryID:id,shapes:geometryJSON(shapes)});
+          submit(shapes, false);
         };
+        var config = {shapes:initial.shapes};
+        ['boundingBoxMins','boundingBoxMaxs'].forEach(function(key) {
+          if (!(key in configuration)) { return; }
+          var p = configuration[key];
+          var components = [p.x, p.y, p.z];
+          if (!components.every(Number.isFinite)) { throw new Error('Invalid model bounds'); }
+          config[key] = components;
+        });
+        command('geometry',-1,{action:'create',geometryID:id,configuration:config});
         geometryHandles[id] = handle;
-        command('geometry',-1,{action:'create',geometryID:id,configuration:geometryJSON(configuration)});
+        liveGeometryCount++;
         return handle;
       };
       thisScene.destroyModelData = function(handle) {
-        if (!handle || geometryHandles[handle.__wapleGeometryID] !== handle || handle.__wapleDestroyed) { return; }
-        handle.__wapleDestroyed = true;
+        if (!handle || geometryHandles[handle.__wapleGeometryID] !== handle) { return; }
         command('geometry',-1,{action:'destroy',geometryID:handle.__wapleGeometryID});
         delete geometryHandles[handle.__wapleGeometryID];
+        liveGeometryCount--;
       };
       __engineState.registerAsset = function(path) {
         if (typeof path !== 'string' || path.length > 1024 || !path || path[0] === '/' || path.indexOf('..') >= 0 || path.indexOf(':') >= 0) {
@@ -546,7 +693,10 @@ enum SceneScriptRuntime {
         values.forEach(function(value) { if (slots[value.slot]) { slots[value.slot].__wapleInitialConfig = clone(value.configuration); } });
       };
       var sceneSettings = Object.create(null);
-      ['clearenabled','clearcolor','zoom','bloom','bloomstrength','bloomthreshold'].forEach(function(key) {
+      ['clearenabled','clearcolor','zoom','bloom','bloomstrength','bloomthreshold',
+       'ambientcolor','skylightcolor','fov','nearz','farz','camerafade','camerashake',
+       'camerashakespeed','camerashakeamplitude','camerashakeroughness','cameraparallax',
+       'cameraparallaxamount','cameraparallaxdelay','cameraparallaxmouseinfluence'].forEach(function(key) {
         Object.defineProperty(thisScene, key, {
           get: function() { return sceneSettings[key]; },
           set: function(value) { sceneSettings[key] = value; command('scene', -1, {property:key,value:value}); }
@@ -564,7 +714,7 @@ enum SceneScriptRuntime {
             var camera = getCameraTransforms.call(thisScene);
             camera.eye = vector(values.camera.eye); camera.center = vector(values.camera.center); camera.up = vector(values.camera.up);
             setCameraTransforms.call(thisScene, camera);
-          } else { sceneSettings[key] = key === 'clearcolor' ? vector(values[key]) : values[key]; }
+          } else { sceneSettings[key] = /color$/.test(key) ? vector(values[key]) : values[key]; }
         });
       };
       __engineState.openUserShortcut = function(name) {
@@ -578,7 +728,7 @@ enum SceneScriptRuntime {
         __engineState.screenResolution.x = width;
         __engineState.screenResolution.y = height;
       };
-      __wapleScriptLayerAt = function (slot) { return slots[slot] || null; };
+      __wapleScriptLayerAt = function (slot) { return live(slots[slot]) ? slots[slot] : null; };
       __waplePublishRuntimeLayers = function (snapshots) {
         for (var i = 0; i < snapshots.length; ++i) {
           var layer = slots[snapshots[i].slot];

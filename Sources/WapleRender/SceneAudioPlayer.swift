@@ -3,6 +3,7 @@
 // 동시성 감사 이전 API 라서 나는 진단이고, 실제 직렬화는 아래 Playlist 주석의 "메인 전용" 규약이 한다.
 @preconcurrency import AVFoundation
 import WapleCore
+import simd
 
 /// 씬 sound 레이어 재생기. pkg 에서 mp3/wav 데이터를 추출해 AVAudioPlayer 로 재생한다.
 ///
@@ -49,6 +50,40 @@ public final class SceneAudioPlayer {
     /// 첫 곡이 소리부터 내고 꺼진다(마운트 직후의 1초짜리 소음).
     private var muted = false
 
+    struct Listener {
+        var eye = SIMD3<Float>.zero
+        var right = SIMD3<Float>(1, 0, 0)
+        var nodes: [Int: Scene3DMath.Node] = [:]
+
+        func mix(_ sound: SceneSound) -> (gain: Float, pan: Float) {
+            guard sound.spatialization else { return (1, 0) }
+            var p = SIMD4<Float>(sound.origin.x, sound.origin.y, sound.origin.z, 1)
+            if let parent = sound.parent, let world = Scene3DMath.worldMatrix(id: parent, nodes: nodes) {
+                p = world.matrix * p
+            }
+            let delta = SIMD3(p.x, p.y, p.z) - eye
+            let distance = simd_length(delta)
+            guard distance.isFinite, distance > 1e-6 else { return (1, 0) }
+            let pan = simd_dot(delta / distance, right)
+            // Use inverse-distance attenuation outside the authored reference radius.
+            // The scene supplies the radius and rolloff, not a measured transfer curve.
+            let radius = sound.minDistance.isFinite && sound.minDistance > 0 ? sound.minDistance : 1
+            let rolloff = sound.attenuation.isFinite ? max(0, sound.attenuation) : 1
+            let gain = radius / (radius + rolloff * max(0, distance - radius))
+            return (gain, pan.isFinite ? max(-1, min(1, pan)) : 0)
+        }
+    }
+
+    private var listener = Listener()
+    private var spatialPlaylists: [(SceneSound, Playlist)] = []
+    var hasSpatialSound: Bool { !spatialPlaylists.isEmpty }
+    func updateListener(_ value: Listener) {
+        listener = value
+        for (sound, playlist) in spatialPlaylists { playlist.setSpatialMix(value.mix(sound)) }
+    }
+
+    func playbackMix(name: String) -> (volume: Float, pan: Float)? { named[name]?.playbackMix }
+
     public init() {}
 
     /// 재생 시작. 각 sound 오브젝트 → 플레이리스트 1개(한 번에 한 곡).
@@ -76,9 +111,11 @@ public final class SceneAudioPlayer {
                               muted: muted)
             // F561(주석 정정): 자동재생 실패(전 후보 디코드 불가)면 named 여도 미등록 — pkg 데이터는 정적이라
             // 트리거 시 재시도해도 같은 디코드 실패(결정적)라 등록이 무의미하다(실질 영향 없음). startsilent 은 애초에 자동재생 안 함.
+            if snd.spatialization { pl.setSpatialMix(listener.mix(snd)) }
             if !snd.startSilent {
                 guard pl.startFirstPlayable() else { continue }
             }
+            if snd.spatialization { spatialPlaylists.append((snd, pl)) }
             playlists.append(pl)
             if triggerable { named[snd.name] = pl }
         }
@@ -102,7 +139,11 @@ public final class SceneAudioPlayer {
 
     public func pause() { playlists.forEach { $0.pause() } }
     public func resume() { playlists.forEach { $0.resume() } }
-    public func teardown() { playlists.forEach { $0.stop() }; playlists.removeAll(); named.removeAll() }
+    public func teardown() {
+        playlists.forEach { $0.stop() }
+        playlists.removeAll(); spatialPlaylists.removeAll(); named.removeAll()
+        listener = Listener()
+    }
 
     /// 재생정책 음소거(stage 3①). **정지가 아니다** — 트랜스포트는 그대로 돌고 출력만 0 이 된다.
     /// 오서 볼륨·설정 볼륨을 덮어쓰지 않으므로 풀면 원래 음량이 그대로 돌아온다.
@@ -239,7 +280,14 @@ nonisolated final class Playlist: NSObject, AVAudioPlayerDelegate, @unchecked Se
     /// 플레이어에 실제로 먹이는 값 — 정책 음소거가 서면 0. **여기 한 자리만 거치게 한다**:
     /// 종전에는 `play(at:)` 과 `setVolume(_:)` 두 곳이 각각 `effectiveVolume` 을 대입했고,
     /// 음소거를 얹으면서 그 복사가 셋이 되면 새 곡만 소리가 새는 부류가 생긴다.
-    var outputVolume: Float { muted ? 0 : effectiveVolume }
+    private var spatialGain: Float = 1
+    private var spatialPan: Float = 0
+    var outputVolume: Float { muted ? 0 : effectiveVolume * spatialGain }
+    var playbackMix: (volume: Float, pan: Float)? { player.map { ($0.volume, $0.pan) } }
+    func setSpatialMix(_ mix: (gain: Float, pan: Float)) {
+        if mix.gain != spatialGain { spatialGain = mix.gain; player?.volume = outputVolume }
+        if mix.pan != spatialPan { spatialPan = mix.pan; player?.pan = spatialPan }
+    }
     func setMuted(_ on: Bool) { muted = on; player?.volume = outputVolume }
     /// F820 라이브 반영 — 사용자 설정 배수만 갈아 끼운다. `authorVolume`(오서/스크립트 관점)과
     /// `muted`(정책 층)는 건드리지 않는다: 세 층이 각자 자기 값만 들고 `outputVolume` 한 자리에서
@@ -301,6 +349,7 @@ nonisolated final class Playlist: NSObject, AVAudioPlayerDelegate, @unchecked Se
             // 단곡 loop 는 네이티브 무한루프(심리스, delegate 불요). 그 외는 delegate 로 다음 곡 결정.
             if mode == "loop" && entries.count == 1 { p.numberOfLoops = -1 } else { p.delegate = self }
             p.volume = outputVolume
+            p.pan = spatialPan
             p.prepareToPlay()
             if paused { resumeCurrent = true }
             else { p.play() }
@@ -404,5 +453,28 @@ extension SceneRenderer: LiveMediaSettingsApplying {
     public func applyLiveMediaSettings(volume: Float, rate: Float) {
         _ = rate
         sceneAudio?.setSettingVolume(volume)
+    }
+}
+
+extension SceneRenderer {
+    /// Use the pose already evaluated for this frame. Querying camera scripts again here
+    /// would advance user code twice for scenes with spatial audio.
+    func updateSceneListener(_ audio: SceneAudioPlayer, camera: ResolvedCamera3DFrame?, eye2D: SIMD2<Float>) {
+        var listener = SceneAudioPlayer.Listener()
+        if let camera {
+            listener.eye = camera.eye
+            let right = simd_cross(camera.center - camera.eye, camera.up)
+            let length = simd_length(right)
+            if length.isFinite, length > 1e-6 { listener.right = right / length }
+            listener.nodes = make3DNodeMap()
+        } else {
+            listener.eye = SIMD3(eye2D.x, eye2D.y, 0)
+            for layer in runtimeSceneDocument?.layers ?? [] where layer.id != 0 {
+                listener.nodes[layer.id] = Scene3DMath.Node(
+                    origin: SIMD3(layer.origin.x, layer.origin.y, layer.originZ), angles: SIMD3(0, 0, layer.angleZ),
+                    scale: SIMD3(layer.scale.x, layer.scale.y, 1), parent: layer.parent, visible: layer.initialVisible)
+            }
+        }
+        audio.updateListener(listener)
     }
 }

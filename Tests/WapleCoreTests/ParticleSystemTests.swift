@@ -790,6 +790,26 @@ final class ParticleSystemTests: XCTestCase {
             .controlPointAttract(scale: -750, threshold: 64, target: Vec3(x: 100, y: 200, z: 0))))
     }
 
+    func testParticleShaderKeepsNullSlotsAndResolvesUserColorsBeforePacking() throws {
+        let material = ParticleMaterial.parse(json("""
+        {"passes":[{"shader":"glow/custom","textures":[null,"normal",null,"mask"],
+          "combos":{"USERCOLORBLEND":1,"REFRACT":1},
+          "constantshadervalues":{"color1":"1 1 1","color2":"0 0 1"},
+          "usershadervalues":{"accent":"color1"}}]}
+        """), userProps: ["accent": "0.1 0.2 0.3"])
+        XCTAssertNil(material.textureName)
+        XCTAssertEqual(material.normalTextureName, "normal")
+        let shader = try XCTUnwrap(material.shader)
+        XCTAssertEqual(shader.name, "glow/custom")
+        XCTAssertEqual(shader.textures, [nil, "normal", nil, "mask"])
+        XCTAssertEqual(shader.constants["color1"], [0.1, 0.2, 0.3])
+        XCTAssertEqual(shader.constants["color2"], [0, 0, 1])
+        XCTAssertEqual(shader.combos["USERCOLORBLEND"], 1)
+        let invalid = ParticleMaterial.parse(json(#"{"passes":[{"shader":"../other","textures":["particle/snow"]}]}"#))
+        XCTAssertNil(invalid.shader)
+        XCTAssertEqual(invalid.textureName, "particle/snow")
+    }
+
     // REFRACT 스크린 굴절 머티리얼 파싱(실측 refractiverain.json 구조): combos.REFRACT + textures[1] 노멀 +
     // constantshadervalues.ui_editor_properties_refract_amount. 노멀 유무가 굴절 경로 게이트.
     func testRefractMaterialParse() {

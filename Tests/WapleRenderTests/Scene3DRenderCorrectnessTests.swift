@@ -581,14 +581,31 @@ final class Scene3DRenderCorrectnessTests: XCTestCase {
     /// dst 를 유지한 채 src 를 더해 빨강+초록=노랑(양쪽 채널 다 높음), 일반(over, alpha=1)은 dst 를
     /// 완전 치환해 순수 초록(빨강 채널 낮음) — 두 결과가 실제로 달라야 파이프라인 선택이 픽셀에
     /// 반영된다는 증거다.
-    private func captureBlendModeCenterPixel(blending: String) throws -> NSColor {
+    func testCoverageBillboardDiscardsLowAlphaAndResolvesHalfAlphaIntoBackground() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal") }
+        let low = try captureBlendModeCenterPixel(blending: "alphatocoverage", alpha: 0.25)
+        let high = try captureBlendModeCenterPixel(blending: "alphatocoverage", alpha: 0.75)
+        XCTAssertLessThan(low.greenComponent, 0.03)
+        XCTAssertGreaterThan(low.redComponent, 0.96)
+        XCTAssertGreaterThan(high.greenComponent, 0.96)
+        XCTAssertLessThan(high.redComponent, 0.03)
+        if device.supportsTextureSampleCount(4) {
+            let half = try captureBlendModeCenterPixel(blending: "alphatocoverage", alpha: 0.5)
+            XCTAssertEqual(half.redComponent, 0.5, accuracy: 0.13)
+            XCTAssertEqual(half.greenComponent, 0.5, accuracy: 0.13)
+        }
+        let translucent = try captureBlendModeCenterPixel(blending: "translucent", alpha: 0.25)
+        XCTAssertEqual(translucent.greenComponent, 0.25, accuracy: 0.06)
+    }
+
+    private func captureBlendModeCenterPixel(blending: String, alpha: Float = 1) throws -> NSColor {
         let scene = """
         {"camera":{"eye":"0 0 5","center":"0 0 0","up":"0 1 0"},
          "general":{"orthogonalprojection":null,"fov":50.0,"clearcolor":"0 0 0"},
          "objects":[
            {"id":0,"model":"models/missing.mdl"},
            {"id":1,"image":"models/bg.json","origin":"0 0 0","size":"20 20","color":"1 0 0","alpha":1},
-           {"id":2,"image":"models/fg.json","origin":"0 0 -0.1","size":"20 20","color":"0 1 0","alpha":1}
+           {"id":2,"image":"models/fg.json","origin":"0 0 -0.1","size":"20 20","color":"0 1 0","alpha":\(alpha)}
          ]}
         """
         let files: [(String, Data)] = [

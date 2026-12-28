@@ -29,6 +29,7 @@ public enum TextRasterizer {
         public let height: Int
         /// Effects enlarge the bitmap but do not enlarge the pointer target.
         public let effectMargin: Int
+        var distanceField: TextDistanceField? = nil
         public var hitSize: SIMD2<Float> { SIMD2(Float(max(0, width - effectMargin * 2)), Float(max(0, height - effectMargin * 2))) }
     }
 
@@ -304,6 +305,29 @@ public enum TextRasterizer {
                           maxWidth: maxWidth, maxRows: maxRows, ellipsis: ellipsis, justify: justify, align: align,
                           style: style, tint: tint)
         }
+        func lineX(_ index: Int) -> CGFloat {
+            let left = 1 + insetX
+            guard lines.count > 1 else { return left }
+            let width = CGFloat(widths[index])
+            switch align {
+            case "center": return (CGFloat(canvasW) - width) / 2
+            case "right": return CGFloat(canvasW) - left - width
+            default: return left
+            }
+        }
+        if style.msdf || style.blur || style.dropShadow {
+            let origins = lines.indices.map { i in
+                CGPoint(x: lineX(i) - (crop?.minX ?? 0),
+                        y: 1 + insetY + ascent + CGFloat(i) * lineH - (crop?.minY ?? 0))
+            }
+            let feather = max(style.activeBlurSize, style.activeShadowSize)
+            let range = max(6, 2 * (style.activeOutlineWidth + feather + 1))
+            if let field = TextDistanceField.glyphs(lines: lines, origins: origins, width: w, height: h, range: range) {
+                let direct = !style.blur && !style.outline && !style.dropShadow && !style.opaqueBackground && !style.needsOffscreen
+                return Raster(rgba: field.raster(style: style, tint: tint), width: w, height: h,
+                              effectMargin: margin, distanceField: direct ? field : nil)
+            }
+        }
         var pixels = Data(count: w * h * 4)
         let ok = pixels.withUnsafeMutableBytes { ptr -> Bool in
             guard let base = ptr.baseAddress,
@@ -333,16 +357,7 @@ public enum TextRasterizer {
             // 근거). 첫 줄을 사용자공간 최상단(y=h-1-ascent)에 그리면 이미 row0=첫 줄이라 텍스처 규약
             // (row0=top)과 그대로 정합한다. 형제 4곳(TexDecoder.swift 등)과 동일하게 무반전으로 통일.
             for (i, line) in lines.enumerated() {
-                // 멀티라인 블록 내 행 정렬(horizontalalign) — 단일 행은 종전 x=1 그대로(무회귀).
-                var x: CGFloat = 1 + insetX
-                if lines.count > 1 {
-                    let lw = CGFloat(widths[i])
-                    switch align {
-                    case "center": x = (CGFloat(canvasW) - lw) / 2
-                    case "right": x = CGFloat(canvasW) - 1 - insetX - lw
-                    default: break
-                    }
-                }
+                let x = lineX(i)
                 ctx.textPosition = CGPoint(x: x, y: CGFloat(canvasH) - 1 - insetY - ascent - CGFloat(i) * lineH)
                 CTLineDraw(line, ctx)
                 if style.outline {

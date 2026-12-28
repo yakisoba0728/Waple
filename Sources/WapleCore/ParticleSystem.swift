@@ -1341,9 +1341,18 @@ public enum RendererKind: Equatable {
     }
 }
 
-public enum BlendKind: Equatable { case additive, translucent }
+public enum BlendKind: Equatable { case additive, translucent, alphaToCoverage }
 
 public struct ParticleMaterial: Equatable {
+    /// Source is resolved by the renderer from the mounted package. Keep empty texture
+    /// slots in place and resolve user bindings with the same precedence as image passes.
+    public struct Shader: Equatable {
+        public let name: String
+        public let combos: [String: Int]
+        public let constants: [String: [Float]]
+        public let textures: [String?]
+    }
+    public private(set) var shader: Shader?
     public let textureName: String?
     public let blend: BlendKind
     /// REFRACT 콤보(스크린 굴절): 노멀맵(normalTextureName=textures[1]) 의 xy 로 씬 컬러 타깃을 재샘플해 곱한다.
@@ -1368,9 +1377,20 @@ public struct ParticleMaterial: Equatable {
         guard let passes = json["passes"] as? [Any], let p0 = passes.first as? [String: Any] else {
             return ParticleMaterial(textureName: nil, blend: .translucent)
         }
-        let blend: BlendKind = (p0["blending"] as? String) == "additive" ? .additive : .translucent
-        let names = (p0["textures"] as? [Any])?.compactMap { $0 as? String } ?? []
-        let albedo = names.first(where: { !$0.isEmpty })
+        let blend: BlendKind
+        switch (p0["blending"] as? String)?.lowercased() {
+        case "additive": blend = .additive
+        case "alphatocoverage": blend = .alphaToCoverage
+        default: blend = .translucent
+        }
+        // Slots are positional. A missing albedo uses the white fallback and must not
+        // promote a normal or a later mask into texture 0.
+        let slots = p0["textures"] as? [Any] ?? []
+        func textureName(_ index: Int) -> String? {
+            guard slots.indices.contains(index), let name = slots[index] as? String, !name.isEmpty else { return nil }
+            return name
+        }
+        let albedo = textureName(0)
         // combos.REFRACT==1 + textures[1] 노멀맵 + constantshadervalues.ui_editor_properties_refract_amount.
         // 콤보 값은 이 파일의 pint 로 읽는다(종전 `as? NSNumber`.intValue 직접 캐스트 — 헬퍼 우회).
         // 파티클 규약은 **문자열 스칼라 거부·언랩 없음**(이 파일의 `pint`/`strictInt` 헬퍼 주석)이라
@@ -1379,7 +1399,7 @@ public struct ParticleMaterial: Equatable {
         var refractComboRaw: Any? = nil
         if let combos = p0["combos"] as? [String: Any] { refractComboRaw = combos["REFRACT"] }
         let refract = pint(refractComboRaw) == 1
-        let normalName = (names.count > 1 && !names[1].isEmpty) ? names[1] : nil
+        let normalName = textureName(1)
         var refractAmount = pfloat((p0["constantshadervalues"] as? [String: Any])?["ui_editor_properties_refract_amount"]) ?? 0.05
         // C⑦a: usershadervalues — {JSON 키=user property 키, JSON 값=셰이더 상수 토큰}(SceneDocument
         // 이미지 레이어 경로와 동일 방향 정정). 파스 시점에 userProps 룩업(런타임 변경은 정적 해석).
@@ -1399,9 +1419,11 @@ public struct ParticleMaterial: Equatable {
         // C4-(ii): constantshadervalues.ui_editor_properties_overbright(refract_amount 와 동일 파스 패턴).
         // 미명시 시 WE 기본 1.0(무변화 — 60씬 중 값이 다른 씬만 실질 변화).
         let overbright = pfloat((p0["constantshadervalues"] as? [String: Any])?["ui_editor_properties_overbright"]) ?? 1
-        return ParticleMaterial(textureName: albedo, blend: blend,
-                                refract: refract && normalName != nil, normalTextureName: normalName,
-                                refractAmount: refractAmount, foggy: foggy, overbright: overbright)
+        var result = ParticleMaterial(textureName: albedo, blend: blend,
+                                      refract: refract && normalName != nil, normalTextureName: normalName,
+                                      refractAmount: refractAmount, foggy: foggy, overbright: overbright)
+        result.shader = SceneDocument.particleShader(p0, userProps: userProps)
+        return result
     }
 }
 
@@ -1896,6 +1918,7 @@ public struct ParticleSystemDef: Equatable {
     public var operators: [ParticleOperator]
     public let renderer: RendererKind
     public let maxCount: Int
+    /// Seconds of simulation to run at creation. Emitter delay is a separate per-emitter field.
     public let startTime: Float
     public let material: ParticleMaterial?
     public private(set) var children: [ChildLink]
@@ -1995,7 +2018,7 @@ public struct ParticleSystemDef: Equatable {
     public var emitterWindow: [EmitterWindow] = []
     /// 이미터별 `cone`(**`sphererandom` 전용** — emitters 와 병렬, 다른 이미터는 항상 0).
     /// 비어 있으면 전 이미터 0(= 원뿔 없음)으로 본다 — 직접 조립한 def 의 무회귀 경로.
-    /// **파스·보존 전용**(시뮬 미배선). 유도·변환식·도달은 `emitterConeThreshold(_:)` 주석.
+    /// 구 이미터의 극축 표본 하한에 사용한다. 변환식은 `emitterConeThreshold(_:)` 참고.
     public var emitterCone: [Float] = []
     /// F623: 실물 def "flags" 비트(1=worldspace, 4=perspective z-원근).
     ///
@@ -2065,9 +2088,8 @@ public struct ParticleSystemDef: Equatable {
     /// `cone == 0` 은 저장값 −1 이고 그건 부재와 완전히 같으므로 **실효 도달 0** 이다 —
     /// 이 키로 그림이 바뀌는 동봉 씬은 없다.
     ///
-    /// **[미해결]** 이 −cos 값을 방향 샘플러가 어떻게 쓰는지는 안 떴다(방출 방향 생성 자리를
-    /// 아직 못 짚었다). 그래서 `ParticleSimulator` 는 이 값을 **읽지 않는다** — 실효 도달 0 인
-    /// 키의 샘플링 규약을 지어내지 않는다.
+    /// 런타임 0x140237dd7–0x140237e0b는 이 값을 하한으로 +1까지 균일하게 뽑는다.
+    /// 0x140237e65–0x140237ea5에서 이 성분은 X축, 나머지 원주는 Y·Z축에 대응한다.
     public static func emitterConeThreshold(_ cone: Float) -> Float {
         -cosf(cone * Float.pi)
     }

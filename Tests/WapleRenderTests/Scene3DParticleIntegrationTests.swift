@@ -17,22 +17,92 @@ final class Scene3DParticleIntegrationTests: XCTestCase {
     private func makeSystem(texRatio: Float = 1,
                             frames: [TexImage.TexFrame] = [],
                             texW: Int = 1, texH: Int = 1,
+                            renderer: RendererKind = .sprite,
                             mutateDef: (inout ParticleSystemDef) -> Void = { _ in }) throws -> SceneRenderer.GPUParticleSystem {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
                                                           width: texW, height: texH, mipmapped: false)
         let tex = try XCTUnwrap(device.makeTexture(descriptor: td))
         var def = ParticleSystemDef(emitters: [], initializers: [], operators: [],
-                                    renderer: .sprite, maxCount: 1, startTime: 0, material: nil)
+                                    renderer: renderer, maxCount: 1, startTime: 0, material: nil)
         mutateDef(&def)
         return SceneRenderer.GPUParticleSystem(
             sim: ParticleSimulator(def: def, seed: 1), def: def, seed: 1, texture: tex,
             blendAdditive: true, origin: .zero, scale: SIMD2(1, 1), texRatio: texRatio,
-            order: 0, isTrail: false, childOf: nil, frames: frames, mapSeqMirror: false)
+            order: 0, isTrail: renderer.isTrail, childOf: nil, frames: frames, mapSeqMirror: false)
     }
 
     /// 2프레임 가로 아틀라스(2×1): 프레임0 = 좌반(u0=0), 프레임1 = 우반(u0=0.5). frametime 은 크게(10s) —
     /// nil 모드 폴터(Int(age/ft)%fc)와 sequence 모드(t×fc×rate)가 같은 age 에서 다른 프레임을 고르게 한다.
+    func testRopeUsesOneSpawnOrderedStripInsteadOfIndependentHeadsInBothProjections() throws {
+        let renderer = SceneRenderer()
+        renderer.projW = 20; renderer.projH = 20
+        let rope = try makeSystem(renderer: .rope(subdivision: 1))
+        var p = Particle()
+        p.size = 1; p.alpha = 0.25; p.color = SIMD3(1, 0, 0)
+        p.pos = SIMD3(-2, 0, 1); p.history = [SIMD3(-100, 0, 0), p.pos]
+        var q = p; q.pos = SIMD3(2, 0, 1); q.alpha = 0.75; q.color = SIMD3(0, 1, 0)
+        var z = q; z.pos = SIMD3(4, 0, 1)
+        let m = Scene3DMath.modelMatrix(origin: SIMD3(3, 4, 5), angles: .zero, scale: SIMD3(repeating: 2))
+        let verts = renderer.particle3DVertices([p, q, z], rope, m: m,
+                                              right: SIMD3(1, 0, 0), up: SIMD3(0, 1, 0))
+        XCTAssertEqual(verts.count, 24 * ParticleShaders.vertexFloats3D)
+        guard verts.count >= 24 * ParticleShaders.vertexFloats3D else { return }
+        let start = (vtx(verts, 0) + vtx(verts, 1)) * 0.5
+        XCTAssertEqual(start, SIMD3(-1, 4, 7))
+        XCTAssertEqual(simd_distance(vtx(verts, 0), vtx(verts, 1)), 4, accuracy: 0.001)
+        XCTAssertEqual(verts[8], 0.25, accuracy: 1e-5)
+        XCTAssertEqual(verts[23 * ParticleShaders.vertexFloats3D + 8], 0.75, accuracy: 1e-5)
+        let flat = renderer.particleVertices([p, q, z], rope)
+        XCTAssertEqual(flat.count, 24 * ParticleShaders.vertexFloats2D)
+        XCTAssertTrue(renderer.particleVertices([p], rope).isEmpty)
+    }
+
+    func testRopeTrailUsesWorldHistorySegmentsAndOnlyRequestedFades() throws {
+        let renderer = SceneRenderer()
+        let trail = try makeSystem(renderer: .ropeTrail(length: 1, subdivision: 1)) {
+            $0.flags |= 1
+            var options = RopeRenderOptions()
+            options.segments = 2; options.fadeAlpha = true; options.fadeSize = true
+            $0.ropeOptions = options
+        }
+        var p = Particle()
+        p.size = 2; p.alpha = 0.8; p.pos = SIMD3(3, 2, 4)
+        p.history = [SIMD3(-3, 0, 1), SIMD3(0, 2, 3), p.pos]
+        let m = Scene3DMath.modelMatrix(origin: SIMD3(10, 99, 9), angles: .zero, scale: SIMD3(repeating: 3))
+        let verts = renderer.particle3DVertices([p], trail, m: m,
+                                              right: SIMD3(1, 0, 0), up: SIMD3(0, 1, 0))
+        XCTAssertEqual(verts.count, 24 * ParticleShaders.vertexFloats3D)
+        guard verts.count == 24 * ParticleShaders.vertexFloats3D else { return }
+        XCTAssertEqual(vtx(verts, 0), p.history[0])
+        XCTAssertEqual(vtx(verts, 0), vtx(verts, 1))
+        XCTAssertEqual(verts[8], 0)
+        // genericropeparticle.vert applies the sine envelope only for TRAILFADEALPHA.
+        let alphas = stride(from: 8, to: verts.count, by: ParticleShaders.vertexFloats3D).map { verts[$0] }
+        XCTAssertEqual(alphas.last!, 0, accuracy: 0.001)
+        XCTAssertEqual(alphas.max()!, p.alpha, accuracy: 1e-6)
+        XCTAssertTrue(verts.allSatisfy(\.isFinite))
+    }
+
+    func testPerspectiveSpriteTrailUsesVelocityAndWEStretchWithDegenerateDirectionFallback() throws {
+        let trail = try makeSystem(texRatio: 2, renderer: .spriteTrail(maxLength: 3, length: 0.5, minLength: 1))
+        var p = Particle()
+        p.size = 2; p.alpha = 1; p.vel = SIMD3(8, 0, 0)
+        let renderer = SceneRenderer()
+        let verts = renderer.particle3DVertices([p], trail, m: matrix_identity_float4x4,
+                                              right: SIMD3(1, 0, 0), up: SIMD3(0, 1, 0))
+        let points = (0..<6).map { vtx(verts, $0) }
+        XCTAssertEqual(points.map(\.x).max()!, 6, accuracy: 1e-6)
+        XCTAssertEqual(points.map(\.y).max()!, 1, accuracy: 1e-6)
+        for velocity: SIMD3<Float> in [.zero, SIMD3(0, 0, 3)] {
+            p.vel = velocity
+            let v = renderer.particle3DVertices([p], trail, m: matrix_identity_float4x4,
+                                                right: SIMD3(1, 0, 0), up: SIMD3(0, 1, 0))
+            XCTAssertEqual(v.count, 6 * ParticleShaders.vertexFloats3D)
+            XCTAssertTrue(v.allSatisfy(\.isFinite))
+        }
+    }
+
     private func twoFrames() -> [TexImage.TexFrame] {
         [TexImage.TexFrame(imageId: 0, time: 10, x: 0, y: 0, width: 1, height: 1),
          TexImage.TexFrame(imageId: 0, time: 10, x: 1, y: 0, width: 1, height: 1)]

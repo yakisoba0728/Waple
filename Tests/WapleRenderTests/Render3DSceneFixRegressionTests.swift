@@ -355,3 +355,38 @@ final class Render3DSceneFixRegressionTests: XCTestCase {
             "F662: 적색 fog(밀도 1 도달)는 평면을 강하게 적색화해야 함 — 무채색 그대로면 fog 경로 미동작")
     }
 }
+
+extension Render3DSceneFixRegressionTests {
+    func testAlternateDocumentDrivesFogBindingsAndScriptsThroughRealCapture() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal") }
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scene = #"""
+        {"camera":{"eye":"0 0 6","center":"0 0 0","up":"0 1 0"},
+         "general":{"orthogonalprojection":null,"fov":50,"fogdistance":true,
+          "fogdistancecolor":{"value":"0 1 0","user":"tint"},"fogdistancestart":0.1,"fogdistanceend":3,
+          "fogdistanceenddensity":{"value":0,"script":"export function update(v) {return engine.runtime > 0.5 ? 1 : 0;}"}},
+         "objects":[{"id":1,"name":"plane","model":"models/plane.mdl","origin":"0 0 0","scale":"4 4 4"}]}
+        """#
+        try Data(#"{"type":"scene","file":"chosen.json","general":{"properties":{"tint":{"type":"color","value":"1 0 0"}}}}"#.utf8)
+            .write(to: root.appendingPathComponent("project.json"))
+        try encodePkg([("chosen.json", Data(scene.utf8)),
+                       ("scene.json", Data(#"{"general":{"fogdistance":false},"objects":[]}"#.utf8)),
+                       ("models/plane.mdl", planeModel()),
+                       ("materials/plane.json", Data(litMeshMaterial.utf8)),
+                       ("materials/white.tex", solidTex(255, 255, 255, w: 2, h: 2))])
+            .write(to: root.appendingPathComponent("scene.pkg"))
+        let project = try ProjectJSONParser.parse(folderURL: root)
+        let renderer = SceneRenderer()
+        defer { renderer.teardown() }
+        try renderer.mountOffscreen(project: project)
+        XCTAssertTrue(renderer.is3D)
+        XCTAssertTrue(renderer.scene3DFog.distanceEnabled)
+        XCTAssertTrue(renderer.scene3DEnvironment?.isDynamic == true)
+        let frames = renderer.captureFrames(width: 64, height: 64, times: [0, 1], toDir: root)
+        XCTAssertEqual(frames.count, 2)
+        let image = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: XCTUnwrap(frames.last))))
+        let center = try XCTUnwrap(image.colorAt(x: 32, y: 32))
+        XCTAssertGreaterThan(center.redComponent, center.greenComponent + 0.3)
+    }
+}

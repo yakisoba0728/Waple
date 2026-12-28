@@ -14,6 +14,7 @@ extension SceneRenderer {
         case .layer: return layers.indices.contains(item.idx) ? layers[item.idx].order : nil
         case .text: return textLayers.indices.contains(item.idx) ? textLayers[item.idx].order : nil
         case .particle: return particleSystems.indices.contains(item.idx) ? particleSystems[item.idx].order : nil
+        case .geometry: return nil
         case .mesh3D: return meshRenderables.indices.contains(item.idx) ? meshRenderables[item.idx].order : nil
         }
     }

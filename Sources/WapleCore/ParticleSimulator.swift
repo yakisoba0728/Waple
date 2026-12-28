@@ -280,7 +280,9 @@ public struct ParticleSimulator {
     private var oneShotEmittersPending: Set<Int>?
     private var hasStepped = false
     private var wasStopped = false
+    private var manualBirthStart: Int?
     private let parentSeed: UInt64
+    private let spawnSize: Float
     private var nextUID = 1
     /// 자식 인스턴스 제어(부모 sim 이 설정): 스폰 위치 오프셋 / 방출 정지(고아·원샷).
     var emitOrigin = SIMD3<Float>(0, 0, 0)
@@ -288,14 +290,27 @@ public struct ParticleSimulator {
     /// 쓰던 채널이고, WE `thisLayer.pause()`(IParticleSystem.pause) 결선도 같은 의미라 렌더러가
     /// 밖에서 세울 수 있게 public 이다 — 가시성 폭만 넓혔고 동작은 불변.
     public var emissionPaused = false
-    /// 누적 시간이 방출 게이트(def.startTime)를 통과했는가 — 원샷 자식의 fired 판정(F432).
-    var reachedStartTime: Bool { time >= def.startTime }
     /// 라이브 오디오 스펙트럼(렌더러가 매 프레임 주입). nil/무신호(silent) = 오디오반응 스킵 → 기존 rate.
     public var currentAudio: AudioSpectrum16?
 
     public init(def: ParticleSystemDef, seed: UInt64,
                 instanceOverrideAnimations: [String: PropertyAnimation] = [:]) {
+        // Standalone callers express their size in units of the supplied definition.
+        self.init(def: def, seed: seed, instanceOverrideAnimations: instanceOverrideAnimations, spawnSize: 1)
+    }
+
+    /// The scene VM initializes both size registers to 0.5 (0x14023b3a1–0x14023b3b7).
+    /// Apply this before the initializer chain. Halving the final vertices would also
+    /// halve absolute sizes produced later by remap operators.
+    public init(scene def: ParticleSystemDef, seed: UInt64,
+                instanceOverrideAnimations: [String: PropertyAnimation] = [:]) {
+        self.init(def: def, seed: seed, instanceOverrideAnimations: instanceOverrideAnimations, spawnSize: 0.5)
+    }
+
+    private init(def: ParticleSystemDef, seed: UInt64,
+                 instanceOverrideAnimations: [String: PropertyAnimation], spawnSize: Float) {
         self.def = def
+        self.spawnSize = spawnSize
         self.rng = SplitMix64(seed: seed)
         self.acc = Array(repeating: 0, count: def.emitters.count)
         // 주 스트림은 authored step으로 만들고, 두 번째 스트림 opcode 4는 `_step` 시작에 패치한다.
@@ -530,7 +545,8 @@ public struct ParticleSimulator {
 
     private func makeInstance(_ link: ChildLink, li: Int, uid: Int, origin: SIMD3<Float>) -> ChildInstance {
         let mix = UInt64(UInt(bitPattern: uid &* 31 &+ li &+ 1))
-        var s = ParticleSimulator(def: link.def, seed: parentSeed &+ 0x9E37_79B9_7F4A_7C15 &* mix)
+        var s = ParticleSimulator(def: link.def, seed: parentSeed &+ 0x9E37_79B9_7F4A_7C15 &* mix,
+                                  instanceOverrideAnimations: [:], spawnSize: spawnSize)
         s.emitOrigin = origin
         // `always`(static)만 origin 이 링크 origin 뿐이다 — 나머지 셋은 `p.pos + link.origin`
         // 이라 부모 파티클 위치가 실려 있다(follow 는 stepChildren 이 매 프레임 갱신도 한다).
@@ -547,7 +563,31 @@ public struct ParticleSimulator {
     public var isPlaying: Bool { !isDrained }
 
     /// IParticleSystem.stop removes particles immediately; it does not merely pause new emission.
+    /// IParticleSystem.emitParticles ignores the automatic emission gate, including after stop().
+    /// Native initializers, control points and the RNG remain shared with normal births. Record the
+    /// first new particle so spawn-linked child systems see these births on the next display step.
+    @discardableResult
+    public mutating func emitParticles(_ count: Int = 1) -> Int {
+        guard count > 0, !def.emitters.isEmpty, def.maxCount > particles.count else { return 0 }
+        if wasStopped {
+            play()
+            emissionPaused = true
+        }
+        // Manual births occur at the current instant. They must not age during initialization.
+        var budget = Self.startupBudget
+        preSimulateIfNeeded(budget: &budget)
+        let n = min(65_536, count, def.maxCount - particles.count)
+        guard n > 0 else { return 0 }
+        if manualBirthStart == nil { manualBirthStart = particles.count }
+        for i in 0..<n {
+            let emitter = i % def.emitters.count
+            particles.append(spawn(def.emitters[emitter], index: emitter))
+        }
+        return n
+    }
+
     public mutating func stop() {
+        manualBirthStart = nil
         emissionPaused = true
         wasStopped = true
         particles.removeAll(keepingCapacity: true)
@@ -567,7 +607,8 @@ public struct ParticleSimulator {
         let audio = currentAudio
         let origin = emitOrigin
         let carriesParent = emitOriginCarriesParentParticle
-        self = ParticleSimulator(def: def, seed: parentSeed, instanceOverrideAnimations: animations)
+        self = ParticleSimulator(def: def, seed: parentSeed, instanceOverrideAnimations: animations,
+                                 spawnSize: spawnSize)
         worldBasis = basis
         currentAudio = audio
         emitOrigin = origin
@@ -593,15 +634,67 @@ public struct ParticleSimulator {
 
     /// dt 만큼 진행 후 살아있는 파티클의 표시 스냅샷을 반환.
     public mutating func step(_ dt: Float) -> [Particle] {
-        guard WapleProfiler.enabled else { return _step(dt) }
+        var budget = Self.startupBudget
+        return step(dt, budget: &budget)
+    }
+
+    // WE particle editor, General → System → Start time. Simulate once at creation, after
+    // the caller has supplied the world basis, control points and audio. Emitter delay and
+    // duration still run on their own clocks. A stopped system gets a fresh clock on play().
+    // A finite startup budget is shared through the tree. Dense definitions can use
+    // larger steps over the same interval. Normal playback does not spend this budget.
+    private static let startupBudget = 2_400_000
+
+    /// Every tick also advances existing child instances. Count that work even when
+    /// the child has no start time of its own. Saturate before multiplying capacities.
+    private static func startupTickCost(_ system: ParticleSystemDef) -> Int {
+        let cap = startupBudget + 1
+        var cost = min(cap, max(1, system.maxCount, system.emitters.count))
+        for link in system.children {
+            let instances = link.trigger == .always ? 1 : link.maxInstances
+            guard instances > 0, link.probability > 0 else { continue }
+            let child = startupTickCost(link.def)
+            guard instances <= (cap - cost) / child else { return cap }
+            cost += instances * child
+        }
+        return cost
+    }
+
+    private mutating func preSimulateIfNeeded(budget: inout Int) {
+        guard !hasStepped, !emissionPaused, manualBirthStart == nil,
+              def.startTime > 0, def.startTime.isFinite else { return }
+        let seconds = min(def.startTime, 600)
+        let cost = Self.startupTickCost(def)
+        let limit = budget / cost
+        guard limit > 0 else { return }
+        // The startup loops for roots (0x14022f2ce) and children (0x14022f430) both
+        // take complete ticks up to the requested time, including the last partial tick.
+        let tick: Float = def.maxCount < 500 ? 0.05 : 0.2
+        let delta = max(tick, seconds / Float(limit))
+        for _ in 0..<limit {
+            guard time < seconds, budget >= cost else { break }
+            budget -= cost
+            _ = advance(delta, budget: &budget, snapshot: false)
+        }
+        if trailSamples > 0 {
+            for i in particles.indices {
+                let position = particles[i].pos + oscPositionOffset(particles[i])
+                particles[i].history = [position]
+            }
+        }
+    }
+
+    private mutating func step(_ dt: Float, budget: inout Int) -> [Particle] {
+        preSimulateIfNeeded(budget: &budget)
+        guard WapleProfiler.enabled else { return advance(dt, budget: &budget, snapshot: true) }
         let t0 = CFAbsoluteTimeGetCurrent()
-        let out = _step(dt)
+        let out = advance(dt, budget: &budget, snapshot: true)
         WapleProfiler.recordParticleStep(count: out.count, seconds: CFAbsoluteTimeGetCurrent() - t0)
         return out
     }
 
-    private mutating func _step(_ dt: Float) -> [Particle] {
-        if dt == 0, hasStepped { return particles.map { display($0) } }
+    private mutating func advance(_ dt: Float, budget: inout Int, snapshot: Bool) -> [Particle] {
+        if dt == 0, hasStepped, manualBirthStart == nil { return particles.map { display($0) } }
         hasStepped = true
         refreshMapSequenceBetweenSteps()
         time += dt
@@ -624,14 +717,15 @@ public struct ParticleSimulator {
         if !hadExternalControlPointUpdate { previousRuntimeControlPoints = runtimeControlPoints }
         updateControlPointPositionAnimations()
         updateControlPointAngleAnimations()
-        let countBeforeEmission = particles.count
-        // 방출(starttime 이후, 자식 원샷/고아는 정지). burst(실물 instantaneous)는 생성 1회 일괄 스폰,
+        let countBeforeEmission = manualBirthStart ?? particles.count
+        manualBirthStart = nil
+        // 방출(이미터 delay 이후, 자식 원샷/고아는 정지). burst(실물 instantaneous)는 생성 1회 일괄 스폰,
         // rate(연속)와 독립 병행(F621).
         // F438: dt==0(정지/재드로 스냅샷 재방출 — `SceneRenderer3D.stepParticleSnapshots` 의
         // `sim.step(0)` 갈래, `SceneRenderer.captureFrames` 의 같은 호출)은 실행 이력
         // (time>0)이 있는 sim 에서만 방출 금지 — step(0) 이 acc/RNG/전멸 후 버스트 재발화 상태를 변이하지
         // 않게. 무이력(time==0) sim 의 초기 버스트는 종전대로 발화(기존 스위트·최초 드로 호환).
-        if !emissionPaused, dt > 0 || time == 0, time >= def.startTime {
+        if !emissionPaused, dt > 0 || time == 0 {
             let wasEmpty = particles.isEmpty  // 버스트 재발화 판정은 스텝 진입 시점 기준(다중 이미터 동시 발화)
             for i in def.emitters.indices {
                 if let pending = oneShotEmittersPending, !pending.contains(i) { continue }
@@ -716,9 +810,9 @@ public struct ParticleSimulator {
                 }
             }
         }
-        stepChildren(dt)
+        stepChildren(dt, budget: &budget)
         // 표시 스냅샷.
-        return particles.map { display($0) }
+        return snapshot ? particles.map { display($0) } : []
     }
 
     /// 동적 씬 override는 정적 `value`가 이미 반영된 def 값을 매번 base로 평가한다.
@@ -1039,9 +1133,9 @@ public struct ParticleSimulator {
     }
 
     /// 자식 인스턴스 일괄 스텝: follow 는 부모 현재 위치로 방출 원점 갱신(부모 사망 → 방출 정지 후 드레인),
-    /// 원샷(spawn/death 버스트)은 startTime·이미터 지연을 지난 첫 방출 기회 후 정지(F432).
+    /// 원샷(spawn/death 버스트)은 각 이미터의 지연을 지난 첫 방출 기회 후 정지(F432).
     /// 방출이 끝나고 자손까지 드레인된 인스턴스는 제거.
-    private mutating func stepChildren(_ dt: Float) {
+    private mutating func stepChildren(_ dt: Float, budget: inout Int) {
         guard !def.children.isEmpty else { return }
         var uidPos: [Int: SIMD3<Float>] = [:]
         if childStates.enumerated().contains(where: { !$0.1.isEmpty && def.children[$0.0].trigger == .follow }) {
@@ -1075,11 +1169,9 @@ public struct ParticleSimulator {
                 }
                 insts[i].sim.currentAudio = currentAudio   // 오디오 하향 전파(무신호면 무영향 → 무회귀)
                 insts[i].sim.worldBasis = worldBasis
-                displays.append(contentsOf: insts[i].sim.step(dt))
-                // F432: startTime 게이트 도달 전에는 fired 마킹하지 않는다 — 종전엔 첫 스텝(누적
-                // time=첫 dt) 후 무조건 정지해 startTime > 첫 dt 인 원샷 자식(rain splash 류)이
-                // 한 개도 방출하지 못한 채 드레인 0 으로 제거됐다.
-                if insts[i].oneShot, !insts[i].fired, insts[i].sim.reachedStartTime,
+                displays.append(contentsOf: insts[i].sim.step(dt, budget: &budget))
+                // A delayed emitter may still be waiting after the child's pre-simulation.
+                if insts[i].oneShot, !insts[i].fired,
                    insts[i].sim.oneShotEmittersPending?.isEmpty == true {
                     insts[i].fired = true; insts[i].sim.emissionPaused = true
                 }
@@ -1332,17 +1424,30 @@ public struct ParticleSimulator {
 
     private mutating func spawn(_ emitter: Emitter, index: Int) -> Particle {
         var p = Particle()
+        p.initialSize = spawnSize
+        p.size = spawnSize
         switch emitter {
         case let .sphere(origin, directions, dmin, dmax, _, _, sign):
-            let u = randomUnitVector()
-            var dir = normalizeSafe(u * s3(directions))
+            // Sphere emitter (0x140237d71–0x140237f21). The third draw is enclosed
+            // volume, not distance. A uniform radius piles large sprites up at the center.
+            // Polar axis is +X. The emitter stretches the sampled vector before measuring
+            // its length, so a zero axis projects the sample instead of resampling a disk.
+            let azimuth = rng.range(0, 2 * .pi)
+            let cone = def.emitterCone.indices.contains(index) ? def.emitterCone[index] : 0
+            let lower = cone == 0 ? -1 : ParticleSystemDef.emitterConeThreshold(cone)
+            let x = rng.range(lower.isFinite ? lower : -1, 1)
+            let yz = sqrtf(max(0, 1 - x * x))
+            let volumeRadius = cbrtf(rng.nextFloat())
+            var dir = SIMD3(x, yz * sinf(azimuth), yz * cosf(azimuth)) * s3(directions)
             // sign: 축별 반구 강제(실물 rain splash "sign":"0 1 0" = 위로만 튐).
             let sg = s3(sign)
             if sg.x != 0 { dir.x = sg.x > 0 ? abs(dir.x) : -abs(dir.x) }
             if sg.y != 0 { dir.y = sg.y > 0 ? abs(dir.y) : -abs(dir.y) }
             if sg.z != 0 { dir.z = sg.z > 0 ? abs(dir.z) : -abs(dir.z) }
             let frame = emitterControlPointFrame(index)
-            let localDisplacement = dir * rng.range(dmin, dmax)
+            // +0xb0 is the unscaled minimum, +0xc0 the span. Keep direction
+            // available for non-zero initial velocity even when both radii are zero.
+            let localDisplacement = dir * (volumeRadius * (dmax - dmin)) + normalizeSafe(dir) * dmin
             let framedDisplacement = frame.appliesBasis
                 ? applyEmitterBasis(localDisplacement, frame.rotation)
                 : localDisplacement
@@ -1356,9 +1461,7 @@ public struct ParticleSimulator {
             // 종전에는 그 이니셜라이저가 여기 초기속도를 덮어썼다(apply 의 velocityRandom 주석 참조).
             let speed = emitterSpeedSample(index)
             if speed != 0 {
-                let framedDirection = frame.appliesBasis
-                    ? normalizeSafe(applyEmitterBasis(dir, frame.rotation))
-                    : dir
+                let framedDirection = normalizeSafe(frame.appliesBasis ? applyEmitterBasis(dir, frame.rotation) : dir)
                 p.vel = framedDirection * speed
             }
         case let .box(origin, dmax, _, _):
@@ -1743,7 +1846,9 @@ public struct ParticleSimulator {
         case let .lifetimeRandom(mn, mx, exp):
             p.lifetime = max(0.0001, randomRange(mn, mx, exponent: exp))
         case let .sizeRandom(mn, mx, exp):
-            p.initialSize = randomRange(mn, mx, exponent: exp); p.size = p.initialSize
+            // Opcode 2 multiplies the existing base (0x14023b67d–0x14023b696).
+            p.initialSize *= randomRange(mn, mx, exponent: exp)
+            p.size = p.initialSize
         case let .colorRandom(mn, mx, exp):
             // [보존/추측] 공유 t 로 min↔max 색 라인을 유지. WE RGB 박스형 분산이 실측되면 color만 A/B 재검토.
             let t = randomFactor(exponent: exp)

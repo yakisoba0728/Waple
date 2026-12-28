@@ -30,7 +30,32 @@ final class DynamicVertexBuffer {
 }
 
 extension SceneRenderer {
-    /// EngineU 버퍼: mvp(항등) + timeAndPad(time,pointer,dt) + pointerLastAndPad + texRes[10](슬롯별 실제 dims)
+    static func effectQuad(halfWidth w: Float, halfHeight h: Float) -> [Float] {
+        [-w, -h, 0, 0, 1,   w, -h, 0, 1, 1,
+         -w,  h, 0, 0, 0,   w,  h, 0, 1, 0]
+    }
+
+    /// Vertex effects can displace a corner by a fraction of the texture's pixel
+    /// extent before projecting it. Feeding clip coordinates here would turn a
+    /// 48-pixel displacement into 24 screen widths. Preserve the y-up UV pairing.
+    private func bindEffectQuad(_ pass: TranslatedPass, target: SIMD4<Float>,
+                                to encoder: MTLRenderCommandEncoder) -> simd_float4x4? {
+        guard pass.usesVertexProjection else {
+            encoder.setVertexBuffer(effectQuadInterleaved, offset: 0, index: 4)
+            return nil
+        }
+        let w = target.x * 0.5, h = target.y * 0.5
+        Self.effectQuad(halfWidth: w, halfHeight: h).withUnsafeBytes {
+            encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 4)
+        }
+        var projection = matrix_identity_float4x4
+        projection.columns.0.x = 1 / w
+        projection.columns.1.y = 1 / h
+        return projection
+    }
+
+    /// EngineU 버퍼: mvp(투영을 쓰는 효과는 픽셀→클립, 생략하면 항등) + timeAndPad(time,pointer,dt)
+    /// + pointerLastAndPad + texRes[10](슬롯별 실제 dims)
     /// + texWrap[12](F162/F163: 슬롯별 1=clamp/0=repeat, pass.texWrap 그대로 — 빌드 시 고정이라 런타임 재계산 불요)
     /// + texFilter[12](감사 V07: 슬롯별 1=nearest/0=linear, pass.texFilter 그대로 — TexImage.noInterpolation)
     /// + layerTint[4](H1: 레이어 color×brightness/alpha — 이펙트는 (1,1,1,1) 기본값) + X-⑤ targetRes[4]
@@ -113,7 +138,7 @@ extension SceneRenderer {
     /// `ndc.xy, u0,v0, rgba, u1,v1, blend, pad`). 꼬리 4 슬롯은 `SPRITESHEETBLEND` 크로스페이드다 —
     /// 시트가 없거나 게이트가 꺼진 파티클은 `u1,v1 = u0,v0` · `blend = 0` 이라 `mix` 가 항등이 되어
     /// **렌더 결과가 종전과 비트동일**하다(`docs/re/sprite-occlusion.md` §11.3).
-    /// sprite = 빌보드 쿼드. rope/ropeTrail = 위치 히스토리 폴리라인을 두께 있는 리본(삼각 스트립).
+    /// sprite = 빌보드 쿼드. rope는 생성 순서대로 입자를 연결하고 ropeTrail은 각 입자의 이동 이력을 연결한다.
     /// spriteTrail = F790: 속도 방향 신장 쿼드(히스토리 리본 아님 — WE 공식 문서).
     func particleVertices(_ snapshot: [Particle], _ sys: GPUParticleSystem) -> [Float] {
         var verts: [Float] = []
@@ -122,25 +147,17 @@ extension SceneRenderer {
         let vf = ParticleShaders.vertexFloats2D
         verts.reserveCapacity(snapshot.count * vf * (sys.isTrail ? 25 : 6))
         func toNDC(_ x: Float, _ y: Float) -> (Float, Float) { let p = sceneToNDC(x, y); return (p.x, p.y) }
+        // WE uploads local centers (0x1402308a0) then multiplies the *expanded* quad
+        // by the object matrix (0x140236600, genericparticle.vert). Only world-space
+        // simulation bypasses that matrix for size. In 2D the emitter stays local.
+        let model = sys.model2D
+        let worldspace = sys.def.flags & 1 != 0
+        let quad = worldspace ? matrix_identity_float4x4 : model
+        let inverse = PuppetPose.safeInverse(quad)
+        let right = Self.particleLocalAxis(SIMD3(1, 0, 0), inverse: inverse)
+        let up = Self.particleLocalAxis(SIMD3(0, 1, 0), inverse: inverse)
         func appendQuad(_ p: Particle, stretch: Float = 1, angleOverride: Float? = nil) {
-            let wx = sys.origin.x + sys.scale.x * p.pos.x
-            // W1-yaxis: 파티클 sim 로컬은 y-up(눈/비 하강=음의 y). 씬 픽셀도 이제 y-up 이라 부호
-            // 일치(종전엔 씬을 y-down 으로 오구현해 `−` 로 상쇄) — 위치·속도(아래 wvy) 동일 부호.
-            let wy = sys.origin.y + sys.scale.y * p.pos.y
-            // 오브젝트 scale 은 **위치·이미터 기하에만** 곱한다. 스프라이트 크기에는 안 곱한다.
-            //
-            // 근거 ①(WE 평문 셰이더, 1차): `common_particles.h:54-58` 의 ComputeParticlePosition 은
-            // 쿼드를 `positionAndSize.w`(=size) 로만 전개하고, 그 공간에 `g_ModelViewProjectionMatrix`
-            // 를 곱한다(genericparticle.vert:88-89). 즉 엔진은 오브젝트 변환을 **위치에 미리 구워**
-            // 업로드하고 M 에는 스케일이 없다 — 크기는 배율을 안 탄다.
-            // 근거 ②(WE 실기 A/B): 3465215190 obj 2432(scale 3.145)를 네 변종으로 재패킹해 대조하면
-            // 위치×s·크기×1 이 정렬후 corr **0.987**(노이즈 바닥 0.997 = 구별불가)로 최고다.
-            // 종전(위치×s·크기×s)은 0.812, 크기에만 곱하면 0.598 로 최악. 3299228616 Fireflies 는
-            // WE 광점 등가 지름 13~53px 인데 종전 코드가 88~240px 을 냈다(4~8배).
-            // 반례로 보이던 둘은 반례가 아니다 — `fairy_glow_large`(scale 50)는 부모가 0.01 이라
-            // 월드 0.5 이고 3D 경로이며, `樱花`(scale 20)는 이미터가 캔버스 밖으로 나가 아무것도
-            // 안 그린다(중화 캡처 차분 0픽셀).
-            // ⚠️ 3D 경로(SceneRenderer3D.swift:2102 colScale)는 **미측정이다.** 같이 고치지 마라.
+            let center = model * SIMD4(p.pos, 1)
             let sizePx = p.size
             // 스프라이트시트(TEXS): mapsequence 는 스폰 확정 시퀀스, 아니면 age/frametime gif 애니.
             // UV = 프레임 서브렉트의 4코너(TL,TR,BR,BL). 회전 프레임이면 코너 배정을 rotationQuarters 만큼
@@ -169,27 +186,19 @@ extension SceneRenderer {
                 ratio = q0.ratio
             }
             let hw = sizePx * 0.5 * stretch, hh = sizePx * ratio * 0.5  // F790: stretch = local X 신장
-            // 3축 회전(WE `common_particles.h` ComputeParticleTangents) 후 화면에 **정사영**한다.
-            //
-            // 2D 경로에는 z 좌표가 없어 out-of-plane 회전을 못 담는다고 보기 쉽지만, 화면
-            // 기저(right=(1,0,0), up=(0,1,0))에 대해 접선을 구하고 **xy 성분만 취하면** 그게
-            // 정사영이다 — x·y 회전은 접선의 화면 성분을 단축시켜 "기울어 납작해짐" 으로
-            // 나타난다(z 성분은 직교 투영이라 버린다). 원근 단축까지는 아니지만 저작 의도의
-            // 주된 효과인 foreshortening 이 살아난다.
-            //
-            // angleOverride(속도 정렬 등)가 있으면 종전대로 그 각만 쓴다 — 그 경로는 롤을
-            // 외부에서 정하는 규약이라 3축을 얹으면 이중 적용이 된다.
-            let ca: Float, sa: Float, upX: Float, upY: Float
+            // Expand in the same local basis as ComputeParticleTangents. Keep z until
+            // after the model transform so an object tilt can project it into x or y.
+            let tangents: (right: SIMD3<Float>, up: SIMD3<Float>)
             if let ang = angleOverride {
-                ca = cos(ang); sa = sin(ang); upX = -sa; upY = ca
+                let ca = cos(ang), sa = sin(ang)
+                tangents = (SIMD3(ca, sa, 0), SIMD3(-sa, ca, 0))
             } else {
-                let t = SceneRenderer.particleTangents(rotation: p.rotation,
-                                                       right: SIMD3(1, 0, 0), up: SIMD3(0, 1, 0))
-                ca = t.right.x; sa = t.right.y     // right 의 화면 성분
-                upX = t.up.x;   upY = t.up.y       // up 의 화면 성분
+                tangents = Self.particleTangents(rotation: p.rotation, right: right, up: up)
             }
+            let dx = quad * SIMD4(tangents.right, 0)
+            let dy = quad * SIMD4(tangents.up, 0)
             func ndc(_ lx: Float, _ ly: Float) -> (Float, Float) {
-                return toNDC(wx + lx * ca + ly * upX, wy + lx * sa + ly * upY)
+                toNDC(center.x + lx * dx.x + ly * dy.x, center.y + lx * dx.y + ly * dy.y)
             }
             // W1-yaxis: quadVertices 와 동형 — uv(0,0) 이 화면 위쪽에 오도록 로컬 hh 코너 재페어링
             // (스프라이트시트 프레임처럼 비대칭 콘텐츠가 있는 파티클의 상하반전 방지).
@@ -208,10 +217,14 @@ extension SceneRenderer {
         func appendSpriteTrailQuad(_ p: Particle) {
             let speed = sqrtf(p.vel.x * p.vel.x + p.vel.y * p.vel.y)  // 씬 로컬(Y-up) — 신장 산정
             guard speed > 0.5 else { appendQuad(p); return }  // ponytail: 방향 부정 임계 0.5px/s
-            // W1-yaxis: 씬 픽셀도 y-up 이라 위치(wy)와 동일 부호(종전 월드 y-down 상쇄용 `−` 제거).
-            let wvx = sys.scale.x * p.vel.x, wvy = sys.scale.y * p.vel.y
+            // Local quads already undergo the full transform after expansion.
+            let velocity = worldspace ? model * SIMD4(p.vel, 0) : SIMD4(p.vel, 0)
             appendQuad(p, stretch: sys.def.renderer.spriteTrailStretch(speed: speed),
-                       angleOverride: atan2(wvy, wvx))
+                       angleOverride: atan2(velocity.y, velocity.x))
+        }
+        if case .rope = sys.def.renderer {
+            appendParticleRibbon(snapshot, system: sys, into: &verts)
+            return verts
         }
         for p in snapshot {
             if case .spriteTrail = sys.def.renderer {
@@ -227,102 +240,10 @@ extension SceneRenderer {
         return verts
     }
 
-    /// 파티클 위치 히스토리(oldest→newest) → 두께 있는 리본. 폭 = size_px, 텍스처 u 는 길이 방향,
-    /// v 는 가로. 알파는 tail(oldest)=0 → head(newest)=full 로 코멧 페이드. 세그먼트 접선의 수직으로
-    /// ±half-width 오프셋해 삼각 스트립을 만든다.
-    /// 붕괴(정지 rope, mouse-follow 헤드리스) 시 false 반환 → 호출자가 쿼드 폴백(NaN/블랭크 방지).
+    /// ropetrail records positions oldest to newest. The shared 2D/3D implementation uses
+    /// genericropeparticle.geom's ±size, left/right u and longitudinal v with optional fades.
     func appendRibbon(_ p: Particle, _ sys: GPUParticleSystem, into verts: inout [Float]) -> Bool {
-        func toNDC(_ x: Float, _ y: Float) -> (Float, Float) { let p = sceneToNDC(x, y); return (p.x, p.y) }
-        let h = p.history
-        // 월드 px 로 변환.
-        var pts: [(Float, Float)] = []
-        pts.reserveCapacity(h.count)
-        // W1-yaxis: appendQuad 의 wy 와 동일 부호(씬 픽셀 y-up).
-        for q in h { pts.append((sys.origin.x + sys.scale.x * q.x, sys.origin.y + sys.scale.y * q.y)) }
-        // 유효 스팬 판정: bbox 대각선이 1px 미만이면 붕괴 → 쿼드.
-        guard pts.count >= 2 else { return false }
-        var minX = pts[0].0, maxX = pts[0].0, minY = pts[0].1, maxY = pts[0].1
-        for pt in pts { minX = min(minX, pt.0); maxX = max(maxX, pt.0); minY = min(minY, pt.1); maxY = max(maxY, pt.1) }
-        if (maxX - minX) + (maxY - minY) < 1 { return false }
-
-        let n = pts.count
-        // **반폭 = size 그대로다.** WE `genericropeparticle.geom:79-80` 이
-        // `trailRightStart = normalize(cross(eye, CP)) * sizeStart` 로 중심에서 ±size 만큼
-        // 벌린다 — 즉 저작 size 는 리본의 **반폭**이고 전체폭은 2×size 다.
-        // 종전엔 쿼드 공식(`(uv.x-0.5)*size`, 전체폭=size)을 그대로 재사용해 `size*0.5` 였고,
-        // 그래서 모든 리본이 **정확히 절반 폭**으로 그려졌다. 쿼드 쪽(appendQuad)은 맞다 —
-        // 두 렌더러가 같은 CPU size 를 받지만 해석 규약이 다르다.
-        let hw = max(0.5, p.size)  // 리본 반폭(px) — scale 미적용(위 appendQuad 근거와 동일)
-        let r = p.color.x, g = p.color.y, b = p.color.z
-        // 접선(중앙차분, 끝은 편차). 0-길이는 직전 유효 접선 계승(NaN 방지 — normalizeSafe 미러).
-        var lastT: (Float, Float) = (1, 0)
-        func tangent(_ i: Int) -> (Float, Float) {
-            let a = pts[max(0, i - 1)], c = pts[min(n - 1, i + 1)]
-            let dx = c.0 - a.0, dy = c.1 - a.1
-            let len = sqrtf(dx * dx + dy * dy)
-            if len > 1e-4 { lastT = (dx / len, dy / len) }
-            return lastT
-        }
-        // 각 히스토리 포인트의 좌/우 엣지 정점(ndc, u, alpha).
-        var edges: [(a: (Float, Float), bEdge: (Float, Float), u: Float, alpha: Float)] = []
-        edges.reserveCapacity(n)
-        for i in 0..<n {
-            let t = tangent(i)
-            let nx = -t.1 * hw, ny = t.0 * hw            // 수직 오프셋(px)
-            let A = toNDC(pts[i].0 + nx, pts[i].1 + ny)
-            let B = toNDC(pts[i].0 - nx, pts[i].1 - ny)
-            let u = Float(i) / Float(n - 1)
-            // **위치 기반 페이드를 얹지 않는다.** WE 의 코멧 페이드(꼬리→머리 그라디언트)는
-            // `TRAILSCROLLALPHA`/`TRAILFADEALPHA` 콤보 뒤에 있고, 기본 `TRAILRENDERER` 경로는
-            // 각 히스토리 포인트 자신의 색·알파(`v_Color`)를 그대로 쓴다
-            // (`genericropeparticle.geom` — 콤보 밖에서 alpha 를 u 로 곱하는 코드가 없다).
-            // 종전엔 `p.alpha * u` 로 항상 페이드를 강제해, 저작이 균일 알파를 의도한 리본도
-            // 꼬리가 투명해졌다. 콤보 지원은 별개 작업이라 여기서는 강제만 걷는다.
-            edges.append((A, B, u, p.alpha))
-        }
-        // 리본도 같은 12-float 스트라이드를 써야 한다(같은 버텍스 버퍼·같은 `pv_main`).
-        // **크로스페이드는 안 얹는다** — WE 의 rope/trail 은 `genericropeparticle.{vert,geom,frag}`
-        // 라는 **다른 셰이더**이고 그 셋에는 `SPRITESHEET`/`SPRITESHEETBLEND` 문자열이 하나도 없다
-        // (동봉 자산 grep 실측 0건). 그래서 `u1,v1 = u0,v0` · `blend = 0` 으로 실어 렌더가
-        // 종전과 비트동일하게 둔다.
-        var rotation = 0
-        var fu0: Float = 0, fu1: Float = 1, fv0: Float = 0, fv1: Float = 1
-        func push(_ pt: (Float, Float), _ u: Float, _ vv: Float, _ al: Float) {
-            var local = SIMD2<Float>((u - fu0) / max(1e-8, fu1 - fu0), (vv - fv0) / max(1e-8, fv1 - fv0))
-            switch rotation {
-            case 1: local = SIMD2(1 - local.y, local.x)
-            case 2: local = 1 - local
-            case 3: local = SIMD2(local.y, 1 - local.x)
-            default: break
-            }
-            let uv = SIMD2(fu0, fv0) + local * SIMD2(fu1 - fu0, fv1 - fv0)
-            verts.append(contentsOf: [pt.0, pt.1, uv.x, uv.y, r, g, b, al, uv.x, uv.y, 0, 0])
-        }
-        // 스프라이트시트: 선택 프레임 렉트로 u(가로)/v(길이) 재매핑(discharge rope 등 —
-        // 미적용 시 시트 전 프레임이 리본에 통째로 늘어난다).
-        // 축 이름은 WE 규약 기준이다 — fu*=폭 방향, fv*=길이 방향(아래 삼각 조립 주석 참조).
-        if !sys.frames.isEmpty {
-            let fc = sys.frames.count
-            let idx = Self.framePair(for: p, system: sys).current
-            let fr = sys.frames[max(0, min(fc - 1, idx))]
-            let tw = Float(max(1, sys.texture.width)), th = Float(max(1, sys.texture.height))
-            rotation = fr.rotationQuarters
-            fu0 = fr.atlasX / tw; fu1 = min(1, (fr.atlasX + fr.atlasWidth) / tw)
-            fv0 = fr.atlasY / th; fv1 = min(1, (fr.atlasY + fr.atlasHeight) / th)
-        }
-        for i in 0..<(n - 1) {
-            let e0 = edges[i], e1 = edges[i + 1]
-            // 쿼드 (A0,B0,B1,A1) → 삼각 2개.
-            //
-            // **u 가 가로(폭), v 가 길이다** — WE `genericropeparticle.geom:110·123·146·159` 가
-            // `v_TexCoord.xy = vec2(0 또는 1, uvMin..uvMax)` 로 낸다. 즉 x 성분이 좌우 엣지
-            // (0/1)이고 y 성분이 리본을 따라 흐른다. 종전엔 정확히 전치돼 있어서(u=길이,
-            // v=가로) 리본 텍스처가 90° 돌아간 채 늘어났다.
-            func V(_ t: Float) -> Float { fv0 + (fv1 - fv0) * t }
-            push(e0.a, fu0, V(e0.u), e0.alpha); push(e0.bEdge, fu1, V(e0.u), e0.alpha); push(e1.bEdge, fu1, V(e1.u), e1.alpha)
-            push(e0.a, fu0, V(e0.u), e0.alpha); push(e1.bEdge, fu1, V(e1.u), e1.alpha); push(e1.a, fu0, V(e1.u), e1.alpha)
-        }
-        return true
+        appendParticleRibbon([p], system: sys, into: &verts)
     }
 
     /// 프레임 시작: 풀 체크아웃 리셋 + **직전 프레임에 사용되지 않은 항목 evict**(크기키/초과분).
@@ -1053,6 +974,7 @@ extension SceneRenderer {
             case .layer: return item.idx < layers.count ? layers[item.idx].order : nil
             case .particle: return item.idx < particleSystems.count ? particleSystems[item.idx].order : nil
             case .text: return item.idx < textLayers.count ? textLayers[item.idx].order : nil
+            case .geometry: return nil
             case .mesh3D: return item.idx < meshRenderables.count ? meshRenderables[item.idx].order : nil
             }
         }
@@ -1141,6 +1063,9 @@ extension SceneRenderer {
                 enc = resumed
             }
             switch item.kind {
+            case .geometry:
+                encodeRuntimeGeometry(slot: item.idx, projection: runtimeCanvasProjection(aspectScale),
+                                      aspect: aspectScale, into: enc, device: device)
             case .mesh3D:
                 break  // 위 런 수집에서 처리(도달 불가)
             case .particle where particleSystems[item.idx].refract
@@ -1156,8 +1081,21 @@ extension SceneRenderer {
                                                     aspectScale: &aspectScale) else { return nil }
                 enc = next
             case .particle:
-                encodeParticle(particleSystems[item.idx], snapshot: particleSnapshot(item.idx), into: enc,
-                               device: device, aspectScale: &aspectScale)
+                let snapshot = particleSnapshot(item.idx)
+                let system = particleSystems[item.idx]
+                if let shader = system.customShader, !snapshot.isEmpty {
+                    var projection = runtimeCanvasProjection(aspectScale)
+                    let offset = (renderCameraParallaxOffset(order: system.order) + frameShakeOffset) * aspectScale
+                    projection.columns.3.x += offset.x
+                    projection.columns.3.y += offset.y
+                    let w = Float(acc.width), h = Float(acc.height)
+                    if drawParticleShader(shader, system: system, particles: snapshot, time: time,
+                                          model: system.model2D, projection: projection,
+                                          right: SIMD3(1, 0, 0), up: SIMD3(0, 1, 0),
+                                          eye: SIMD3(baseCameraEye2D(at: time), 0),
+                                          target: SIMD4(w, h, w, h), into: enc) { break }
+                }
+                encodeParticle(system, snapshot: snapshot, into: enc, device: device, aspectScale: &aspectScale)
             case .text where textLayers[item.idx].def.colorBlendMode != 0:
                 // C⑥: colorBlendMode 텍스트 — 이미지 레이어와 동일 인코더 분할(acc 스냅샷 dst 블렌드).
                 guard let next = runBlendModeText(
@@ -1559,7 +1497,8 @@ extension SceneRenderer {
         // JS 평가 비용 0(propScripts/animLayerScripts 가 비어 있으면 nil).
         let scriptUpdateKeys = Set(layer.propScripts.filter { $0.engine.hasUpdate }.map { $0.key })
         let scriptRB: ScriptLayerReadBack? = {
-            guard layer.def != nil, !layer.propScripts.isEmpty || !layer.animLayerScripts.isEmpty else { return nil }
+            guard layer.def != nil,
+                  runtimeLayerSlots.contains(layer.uid) || !layer.propScripts.isEmpty || !layer.animLayerScripts.isEmpty else { return nil }
             return readBackScriptLayerState(index: layer.uid)   // uid = doc.layers 인덱스 = JS layers 인덱스
         }()
         if let def = layer.def, let device {
@@ -1912,6 +1851,7 @@ extension SceneRenderer {
                 enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1)
             }
             guard bindEngineParameters(custom.engineParams, to: enc) else { return }
+            if custom.usesAudio { bindShaderAudio(to: enc) }
             enc.setVertexTexture(texture, index: 0)
             enc.setFragmentTexture(texture, index: 0)
             for (slot, tex) in custom.aux {
@@ -2086,7 +2026,7 @@ extension SceneRenderer {
         // JS layers 인덱스 = 이미지 레이어 수 + 텍스트 uid(sceneScriptLayers 의 이미지→텍스트 순서).
         // content `text` update도 preview3dclock처럼 `thisLayer.angles`를 대입할 수 있다. 그 경로는
         // propScripts 배열에 없으므로 엔진 존재 자체도 read-back 게이트에 포함한다.
-        if (!t.propScripts.isEmpty || t.engine != nil),
+        if (runtimeLayerSlots.contains(sceneScriptImageLayerCount + t.uid) || !t.propScripts.isEmpty || t.engine != nil),
            let rb = readBackScriptLayerState(index: sceneScriptImageLayerCount + t.uid) {
             let updateKeys = Set(t.propScripts.filter { $0.engine.hasUpdate }.map { $0.key })
             if let o = rb.origin, !updateKeys.contains("origin"),
@@ -2230,9 +2170,23 @@ extension SceneRenderer {
 
     /// E1(④): 2D 파티클 visible 프로퍼티 스크립트 재평가(레이어 encodeLayer/텍스트 encodeText 의 "visible"
     /// 케이스와 동일 규약 — 이전 평가값을 current 로 전달, 스크립트 없으면 정적 초기값). 반환값이 draw 게이트.
+    /// A script can change the layer list between evaluation and encoding. Keep visibility
+    /// on the evaluated system so a removed root cannot shift the results onto another one.
+    func evaluateParticleScripts(time: Float) {
+        for index in particleSystems.indices {
+            let visible = particleScriptVisible(index, time: time)
+            particleSystems[index].visible3D = visible
+        }
+    }
+
     func particleScriptVisible(_ idx: Int, time: Float) -> Bool {
-        guard idx < particleSystems.count, let engine = particleSystems[idx].visibleEngine else {
-            guard idx < particleSystems.count else { return true }
+        guard particleSystems.indices.contains(idx) else { return false }
+        if let (root, _) = particleDescendantPath(from: idx) {
+            // Descendants share their authored layer. Never re-run a parent's side effects.
+            let visible = scriptParticleVisible[root] ?? particleSystems[root].initialVisible
+            return visible && !particleSystems[root].hiddenByAncestor
+        }
+        guard let engine = particleSystems[idx].visibleEngine else {
             return particleSystems[idx].initialVisible && !particleSystems[idx].hiddenByAncestor
         }
         engine.setRuntime(Double(time))
@@ -2246,6 +2200,19 @@ extension SceneRenderer {
         // 조상 상속 하드 게이트(encodeLayer 와 동일 규약) — 스크립트 평가와 play/pause 반영을 모두
         // 끝낸 뒤에 가린다(방출 상태·사이드이펙트는 보존, 드로우만 스킵).
         return v && !particleSystems[idx].hiddenByAncestor
+    }
+
+    /// 스펙트럼 버퍼 슬롯은 레이어·입자·이펙트의 번역 셰이더가 공유한다.
+    func bindShaderAudio(to enc: MTLRenderCommandEncoder) {
+        func bind(_ arr: [Float], _ idx: Int) {
+            arr.withUnsafeBytes {
+                enc.setVertexBytes($0.baseAddress!, length: $0.count, index: idx)
+                enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: idx)
+            }
+        }
+        bind(currentSpectrum.left, 2); bind(currentSpectrum.right, 3)
+        bind(left32, 5); bind(right32, 6)
+        bind(left64, 7); bind(right64, 8)
     }
 
     /// 파티클 시스템 1개의 스냅샷을 빌보드 쿼드로 드로우(additive/translucent).
@@ -2263,7 +2230,10 @@ extension SceneRenderer {
         let nearPipe = sys.noInterp ? (sys.blendAdditive ? additiveNearestPipeline : translucentNearestPipeline) : nil
         guard !snapshot.isEmpty,
               let pipe = nearPipe ?? linearPipe else { return }
-        let verts = particleVertices(snapshot, sys)
+        var verts = particleVertices(snapshot, sys)
+        if sys.def.material?.blend == .alphaToCoverage {
+            ParticleShaders.setCoverage(&verts, stride: ParticleShaders.vertexFloats2D, multisampled: false)
+        }
         // 트레일은 파티클당 정점 수가 가변(붕괴 시 0) — 빈 버텍스면 드로우 스킵.
         let vertexCount = verts.count / ParticleShaders.vertexFloats2D
         guard vertexCount > 0 else { return }
@@ -2328,7 +2298,10 @@ extension SceneRenderer {
             return
         }
         guard !snapshot.isEmpty, let normal = sys.normalTexture else { return }
-        let verts = particleVertices(snapshot, sys)
+        var verts = particleVertices(snapshot, sys)
+        if sys.def.material?.blend == .alphaToCoverage {
+            ParticleShaders.setCoverage(&verts, stride: ParticleShaders.vertexFloats2D, multisampled: false)
+        }
         let vertexCount = verts.count / ParticleShaders.vertexFloats2D
         guard vertexCount > 0 else { return }
         let buffer = pageResolved ? verts.withUnsafeBytes { raw in
@@ -2640,7 +2613,9 @@ extension SceneRenderer {
                                              texRes: last.texRes, texWrap: last.texWrap, texFilter: last.texFilter,
                                              scripts: last.scripts, fullFrameSlots: last.fullFrameSlots,
                                              swapPair: last.swapPair, mediaArtworkSlots: last.mediaArtworkSlots,
-                                             animations: last.animations))
+                                             animations: last.animations, engineParams: last.engineParams,
+                                             materialParams: last.materialParams, compositeSlots: last.compositeSlots,
+                                             usesVertexProjection: last.usesVertexProjection))
             }
             // 멀티패스: 이름 있는 FBO(다운스케일 또는 X-① 절대 크기)를 풀에서 할당하고, 각 패스를
             // target(fbo|dst)에 순차 실행.
@@ -2924,7 +2899,7 @@ extension SceneRenderer {
                 guard let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return false }
                 enc.setRenderPipelineState(pass.pipeline)
                 // 변환본 규약: 인터리브드 쿼드 buffer(4), p buffer(0)·EngineU buffer(1) 는 vert+frag 양쪽.
-                enc.setVertexBuffer(effectQuadInterleaved, offset: 0, index: 4)
+                let projection = bindEffectQuad(pass, target: targetRes, to: enc)
                 if !pass.material.isEmpty {
                     var mat = pass.material
                     // 상수 프로퍼티 스크립트: update(현재값) → 슬롯 갱신(컬러 사이클 등 시간 함수).
@@ -2953,12 +2928,26 @@ extension SceneRenderer {
                 let dynamicTextures = dynamicEffectTextures(for: pass, fullFrameSnapshot: fullFrameSnapshot)
                 let eng = engineUniform(time: time, texRes: runtimeTexRes(for: pass, src: passSrc, fboTex: fboTex,
                                                                         overrides: dynamicTextures),
-                                        texWrap: pass.texWrap, texFilter: pass.texFilter, targetRes: targetRes)
+                                        texWrap: pass.texWrap, texFilter: pass.texFilter, targetRes: targetRes,
+                                        mvp: projection)
                 eng.withUnsafeBytes {
                     enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 1)
                     enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1)
                 }
-                guard bindEngineParameters(pass.engineParams, to: enc) else { enc.endEncoding(); return false }
+                // e.g. xray projects a quad, then maps the pointer back to local
+                // pixels with its inverse before normalizing by texture size.
+                var overrides: [String: [Float]] = [:]
+                if let projection, pass.engineParams.contains(where: {
+                    $0.name == "g_ModelViewProjectionMatrixInverse" || $0.name == "g_EffectModelViewProjectionMatrixInverse"
+                }) {
+                    let inverse = Scene3DMath.matrixElements(projection.inverse)
+                    overrides["g_ModelViewProjectionMatrixInverse"] = inverse
+                    overrides["g_EffectModelViewProjectionMatrixInverse"] = inverse
+                }
+                guard bindEngineParameters(pass.engineParams, to: enc, overrides: overrides) else {
+                    enc.endEncoding()
+                    return false
+                }
                 for (slot, source) in pass.binds {
                     // T09-D2: `previous`(source == −1) 는 이펙트 입력이 아니라 **체인의 현재 소스**다.
                     // compose 가 없는 이펙트에서는 `passSrc === src` 라 종전과 같은 텍스처가 물린다.
@@ -2975,17 +2964,7 @@ extension SceneRenderer {
                     enc.setVertexTexture(texture, index: slot)
                     enc.setFragmentTexture(texture, index: slot)
                 }
-                if pass.usesAudio {  // 스펙트럼 버퍼(16:2/3, 32:5/6, 64:7/8).
-                    func bind(_ arr: [Float], _ idx: Int) {
-                        arr.withUnsafeBytes {
-                            enc.setVertexBytes($0.baseAddress!, length: $0.count, index: idx)
-                            enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: idx)
-                        }
-                    }
-                    bind(currentSpectrum.left, 2); bind(currentSpectrum.right, 3)
-                    bind(left32, 5); bind(right32, 6)
-                    bind(left64, 7); bind(right64, 8)
-                }
+                if pass.usesAudio { bindShaderAudio(to: enc) }
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 enc.endEncoding()
             }

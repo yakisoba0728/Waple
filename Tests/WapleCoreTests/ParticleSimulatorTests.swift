@@ -18,6 +18,30 @@ final class ParticleSimulatorTests: XCTestCase {
             renderer: .sprite, maxCount: maxCount, startTime: 0, material: nil)
     }
 
+    func testManualEmissionRespectsCapacityAndRestartWhileLeavingEmitterPaused() throws {
+        var sim = ParticleSimulator(def: linearDef(lifetime: 3, maxCount: 4), seed: 55)
+        sim.stop()
+        XCTAssertEqual(sim.emitParticles(-1), 0)
+        XCTAssertEqual(sim.liveCount, 0)
+        XCTAssertEqual(sim.emitParticles(), 1)
+        XCTAssertTrue(sim.isPlaying)
+        XCTAssertTrue(sim.emissionPaused)
+        let first = try XCTUnwrap(sim.step(0.25).first)
+        XCTAssertEqual(first.pos.x, 2.5, accuracy: 0.001)
+        XCTAssertEqual(first.size, 5)
+        XCTAssertEqual(sim.liveCount, 1)
+        XCTAssertEqual(sim.emitParticles(Int.max), 3)
+        XCTAssertEqual(sim.emitParticles(1), 0)
+        XCTAssertEqual(sim.step(0).count, 4)
+        XCTAssertEqual(sim.step(0).count, 4)
+        sim.stop()
+        XCTAssertFalse(sim.isPlaying)
+        XCTAssertTrue(sim.step(0).isEmpty)
+        sim.play()
+        XCTAssertFalse(sim.emissionPaused)
+        XCTAssertEqual(sim.step(0.25).count, 4)
+    }
+
     func testMovementTrajectory() {
         var sim = ParticleSimulator(def: linearDef(), seed: 1)
         let a = sim.step(1.0)

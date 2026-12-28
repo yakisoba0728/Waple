@@ -61,7 +61,7 @@ public protocol LiveMediaSettingsApplying: AnyObject {
 ///     붙이면 그 호출이 **에러**가 되어 `swift test` 가 통째로 안 선다.~~
 /// 실제 실행 규율은 위 문단(메인 큐 한정 + mountToken 세대 가드)이고, 그것이 이 표기의 근거다.
 @MainActor
-public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSettingsApplying,
+public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSettingsApplying, MediaPreparationReporting,
                                   WallpaperFrameCapturing, @unchecked Sendable {
     public static let playbackCycleEndedNotification = Notification.Name("waple.videoPlaybackCycleEnded")
     /// Conservative AVFoundation-native containers used directly without conversion.
@@ -74,10 +74,20 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
         nativeVideoExtensions.contains(url.pathExtension.lowercased())
     }
 
+    private let preparation = MediaPreparation()
+    public var onPreparationEvent: (@MainActor (MediaPreparationEvent) -> Void)? {
+        get { preparation.handler }
+        set { preparation.handler = newValue }
+    }
+    public private(set) var playbackURL: URL?
+
     private(set) var player: AVQueuePlayer?
     private var looper: AVPlayerLooper?
     private var playerLayer: AVPlayerLayer?
     private var statusObservation: NSKeyValueObservation?
+    private var looperObservation: NSKeyValueObservation?
+    private var failedItemObserver: NSObjectProtocol?
+    private var firstFrameTask: Task<Void, Never>?
     private weak var container: NSView?
     private var occlusionObserver: NSObjectProtocol?
     private var cycleEndObserver: NSObjectProtocol?
@@ -130,6 +140,7 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
     public func mount(in container: NSView, project: WallpaperProject) throws {
         mountToken &+= 1
         let token = mountToken
+        preparation.begin()
         lastError = nil
         attemptedPlaybackRecovery = false
         projectId = project.id
@@ -172,6 +183,7 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
             throw RendererError.unsupportedCodec
         }
         self.container = container   // teardown 이 nil 로 만들면 완료 콜백이 스킵(취소 신호)
+        armConversionTimeout(url, token: token)
         NSLog("%@", "[Waple] converting \(url.lastPathComponent) via ffmpeg…")
         convert(url) { [weak self] mp4 in
             // weak 캡처를 여기서 강참조로 승격한다: weak 캡처는 가변 저장소라, 이어지는 메인 홉
@@ -183,14 +195,14 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
                 guard self.mountToken == token, let container = self.container else { return }
                 guard let mp4 else {
                     self.lastError = RendererError.unsupportedCodec
-                    Self.postFailureNotification(RendererError.unsupportedCodec, url: url)   // F555: 변환 실패 표면화
+                    self.failPlayback(RendererError.unsupportedCodec, url: url)   // F555: 변환 실패 표면화
                     NSLog("%@", "[Waple] video conversion failed, no playback: \(url.path)")
                     return
                 }
                 do { try self.attachPlayer(url: mp4, container: container, project: project, fromConversion: true) }
                 catch {
                     self.lastError = error
-                    Self.postFailureNotification(error, url: url)   // F555
+                    self.failPlayback(error, url: url)   // F555
                     NSLog("%@", "[Waple] converted video mount failed: \(error)")
                 }
             }
@@ -207,6 +219,10 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
         let token = mountToken
         projectId = project.id
         playingConvertedOutput = fromConversion
+        playbackURL = url
+        preparation.armTimeout { [weak self] in
+            self?.recordPlayerItemFailure(URLError(.timedOut), url: url, token: token)
+        }
         // [2026-08-25] `AVPlayerItem(url:)` 대신 `AVURLAsset` 을 지역에 들고 그것으로 만든다.
         // 결과는 같다(전자가 내부에서 하는 일이 이것이다). 바뀌는 것은 아래에서 `item.asset` 을
         // 읽지 않아도 된다는 것뿐이다 — `item.asset` 의 정적 타입은 `AVAsset` 이고 그 타입은
@@ -223,7 +239,7 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
         }
         // F565: loadValuesAsynchronously/statusOfValue/tracks 는 deprecated — load(_:) async 계열로 국소
         // 교체(로드 실패·재생 불가를 표면화 — 재생 불가 분기는 F600 참조).
-        Task { [weak self] in
+        firstFrameTask = Task { [weak self] in
             do {
                 // F600: hev1(hvcC 없는 HEVC) mp4 는 status=.readyToPlay + 오디오 트랙 존재로 보고돼
                 // .failed 관찰·tracks.isEmpty 두 감지를 모두 우회한다(코퍼스 3448728208 실측:
@@ -231,7 +247,20 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
                 // DeepScan.scanVideo 프로브(isPlayable && hasVideo)와 정합하게 검사해 F550 회복을 발동.
                 let (isPlayable, tracks, _) = try await asset.load(.isPlayable, .tracks, .duration)
                 let hasVideo = tracks.contains { $0.mediaType == .video }
-                if !isPlayable || !hasVideo { self?.recoverUnplayableLoadedAsset(url: url, token: token) }
+                guard !Task.isCancelled, self?.mountToken == token else { return }
+                guard isPlayable && hasVideo else {
+                    self?.recoverUnplayableLoadedAsset(url: url, token: token)
+                    return
+                }
+                // Hidden or paused candidates may never make AVPlayerLayer.readyForDisplay true.
+                // Decode an actual source frame independently of display visibility and player rate.
+                if self?.preparation.handler != nil {
+                    let generator = AVAssetImageGenerator(asset: asset)
+                    generator.maximumSize = CGSize(width: 128, height: 128)
+                    _ = try await generator.image(at: .zero)
+                }
+                guard !Task.isCancelled, let self, self.mountToken == token else { return }
+                self.preparation.ready()
             } catch {
                 self?.recordPlayerItemFailure(error, url: url, token: token)
             }
@@ -240,6 +269,24 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
         item.audioTimePitchAlgorithm = .spectral
         let queue = AVQueuePlayer()
         let looper = AVPlayerLooper(player: queue, templateItem: item)
+        // The looper actually plays copies. Failures on those copies need not change the template.
+        looperObservation = looper.observe(\.status, options: [.initial, .new]) { [weak self] looper, _ in
+            if looper.status == .failed {
+                self?.recordPlayerItemFailure(looper.error, url: url, token: token)
+            }
+        }
+        failedItemObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main
+        ) { [weak self, weak looper] note in
+            guard let item = note.object as? AVPlayerItem else { return }
+            let id = ObjectIdentifier(item)
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            MainActor.assumeIsolated {
+                guard let self, let looper, self.mountToken == token,
+                      looper.loopingPlayerItems.contains(where: { ObjectIdentifier($0) == id }) else { return }
+                self.recordPlayerItemFailure(error, url: url, token: token)
+            }
+        }
         cycleEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
         ) { [weak self, weak queue, weak looper] notification in
@@ -333,11 +380,10 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
         DispatchQueue.main.async { [weak self] in
             guard let self, self.mountToken == token else { return }
             let finalError = error ?? RendererError.unsupportedCodec
-            self.lastError = finalError
             NSLog("%@", "[Waple] video playback failed for \(url.path): \(String(describing: error))")
             // F555: 회복이 시작되지 않으면(불가/소진/변환 결과물) 최종 실패 — 앱 계층 표면화 연결점.
             if !self.recoverPlaybackFailureIfPossible(url: url, token: token) {
-                Self.postFailureNotification(finalError, url: url)
+                self.failPlayback(finalError, url: url)
             }
         }
     }
@@ -362,15 +408,21 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
     private func recoverPlaybackFailureIfPossible(url: URL, token: UInt64) -> Bool {
         guard !attemptedPlaybackRecovery, !playingConvertedOutput, converterAvailable(), container != nil else { return false }
         attemptedPlaybackRecovery = true
+        // Retire every outstanding producer for the old source *before* conversion. A second
+        // notification from that source must not discard the candidate while recovery is pending.
+        mountToken &+= 1
+        let recoveryToken = mountToken
+        stopPlayback()
+        armConversionTimeout(url, token: recoveryToken)
         NSLog("%@", "[Waple] attempting ffmpeg recovery for native video: \(url.lastPathComponent)")
         convert(url) { [weak self] mp4 in
             guard let self else { return }   // 승격 근거는 mount 의 같은 패턴 주석 참조
             DispatchQueue.main.async {
-                guard self.mountToken == token, let container = self.container else { return }
+                guard self.mountToken == recoveryToken, let container = self.container else { return }
                 guard let mp4 else {
                     // F600: F600 경로(헤더 판정 → 회복 우선)는 여기까지 lastError 가 nil — 최종 실패를 기록.
                     self.lastError = RendererError.unsupportedCodec
-                    Self.postFailureNotification(RendererError.unsupportedCodec, url: url)   // F555: 회복 실패 = 최종 실패
+                    self.failPlayback(RendererError.unsupportedCodec, url: url)   // F555: 회복 실패 = 최종 실패
                     return
                 }
                 do {
@@ -389,12 +441,28 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
                     try self.attachPlayer(url: mp4, container: container, project: project, fromConversion: true)
                 } catch {
                     self.lastError = error
-                    Self.postFailureNotification(error, url: url)   // F555
+                    self.failPlayback(error, url: url)   // F555
                     NSLog("%@", "[Waple] ffmpeg recovery mount failed: \(error)")
                 }
             }
         }
         return true
+    }
+
+    private func armConversionTimeout(_ url: URL, token: UInt64) {
+        // FFmpegConverter may try two 300-second encodes, each with a five-second cleanup window.
+        preparation.armTimeout(after: 630) { [weak self] in
+            guard let self, self.mountToken == token else { return }
+            self.failPlayback(URLError(.timedOut), url: url)
+        }
+    }
+
+    private func failPlayback(_ error: Error, url: URL) {
+        mountToken &+= 1
+        lastError = error
+        stopPlayback()
+        guard preparation.fail(error) else { return }
+        Self.postFailureNotification(error, url: url)
     }
 
     /// 수동 정지·가림 정지의 합성(WebRenderer 의 isEffectivelyPaused 와 같은 모델).
@@ -525,6 +593,7 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
     }
 
     public func teardown() {
+        preparation.cancel()
         mountToken &+= 1
         stopPlayback()
         container = nil
@@ -535,6 +604,13 @@ public final class VideoRenderer: @MainActor WallpaperRenderer, LiveMediaSetting
     }
 
     private func stopPlayback() {
+        firstFrameTask?.cancel()
+        firstFrameTask = nil
+        playbackURL = nil
+        if let observer = failedItemObserver { NotificationCenter.default.removeObserver(observer) }
+        failedItemObserver = nil
+        looperObservation?.invalidate()
+        looperObservation = nil
         volumeRampTimer?.invalidate(); volumeRampTimer = nil; volumeRamp = nil
         if let observer = cycleEndObserver { NotificationCenter.default.removeObserver(observer) }
         cycleEndObserver = nil
@@ -567,4 +643,24 @@ extension Notification.Name {
     /// userInfo["error"]: Error, userInfo["url"]: 실패한 소스 URL. 앱 계층(배너/상태 표시)이 구독해
     /// 사용자에게 표면화하는 연결점(종전엔 lastError 쓰기만 하고 소비자가 없어 검은 화면이 무표시였다).
     public static let wapleVideoPlaybackFailed = Notification.Name("wapleVideoPlaybackFailed")
+}
+
+extension VideoRenderer: ClonePlaybackSynchronizing {
+    @MainActor public func synchronizePlayback(with leader: WallpaperRenderer) {
+        guard let leader = leader as? VideoRenderer, leader !== self,
+              let projectId, leader.projectId == projectId,
+              !isEffectivelyPaused, !leader.isEffectivelyPaused else { return }
+        Self.alignPlayback(player, with: leader.player)
+    }
+
+    /// Leave rate/mute policy untouched. Repeated seeks for sub-frame offsets can themselves
+    /// interrupt playback, so only real drift is corrected.
+    @MainActor static func alignPlayback(_ follower: AVPlayer?, with leader: AVPlayer?) {
+        guard let follower, let leader, follower !== leader else { return }
+        let target = leader.currentTime()
+        let current = follower.currentTime().seconds
+        guard target.seconds.isFinite, target.seconds >= 0, current.isFinite,
+              abs(current - target.seconds) > 1.0 / 30 else { return }
+        follower.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
 }

@@ -10,14 +10,15 @@ final class Scene3DEnvironmentRuntime {
                        "fogdistancestartdensity", "fogdistanceenddensity", "fogheight", "fogheightcolor",
                        "fogheightstart", "fogheightend", "fogheightstartdensity", "fogheightenddensity"]
 
-    init(general: [String: Any], makeEngine: (String) -> TextScriptEngine?) {
+    init(general: [String: Any], makeEngine: (String, String?) -> TextScriptEngine?) {
         self.general = general
         var animations: [String: PropertyAnimation] = [:]
         var scripts: [(String, TextScriptEngine)] = []
         for key in Self.keys {
             guard let binding = general[key] as? [String: Any] else { continue }
             if let animation = PropertyAnimation.parse(binding) { animations[key] = animation }
-            if let source = binding["script"] as? String, let engine = makeEngine(source) {
+            let properties = binding["scriptproperties"].flatMap { SceneScriptRuntime.json($0) }
+            if let source = binding["script"] as? String, let engine = makeEngine(source, properties) {
                 scripts.append((key, engine))
             }
         }
@@ -104,18 +105,5 @@ struct Scene3DLightRuntime {
         light.castVolumetrics = flag("castvolumetrics", authored.castVolumetrics)
         light.castShadow = flag("castshadow", authored.castShadow)
         return light
-    }
-}
-
-extension SceneRenderer {
-    var scene3DUserValues: [String: Any] {
-        variantProperties.mapValues { value in
-            switch value {
-            case .string(let value): return value as Any
-            case .number(let value): return value as Any
-            case .bool(let value): return value as Any
-            case .none: return NSNull()
-            }
-        }
     }
 }

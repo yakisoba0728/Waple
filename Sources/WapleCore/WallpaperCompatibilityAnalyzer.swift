@@ -511,6 +511,8 @@ public enum WallpaperCompatibilityAnalyzer {
                 relativePath: project.fileName
             ))
             checkMainFile(project: project, raw: raw, folderURL: folderURL, issues: &issues)
+        case .unknown where project.type.isImage:
+            checkMainFile(project: project, raw: raw, folderURL: folderURL, issues: &issues)
         case .unknown(let rawType):
             issues.append(WallpaperCompatibilityIssue(
                 severity: .error,
@@ -556,17 +558,10 @@ public enum WallpaperCompatibilityAnalyzer {
             //      종전 스캐너는 **pkg** 를 열어 서로 다른 씬을 검사했다.
             // **코퍼스 도달 0건**: 설치본 191 + 동봉 170 전건에 `.pkg` 가 0개고 `file` 이 전건 실재한다
             // (WallpaperCompatibilityCorpusAuditTests 가 그 분포를 고정한다). 즉 판정 수치는 안 움직인다.
-            let hasScenePackage: Bool
-            if case .package = sceneMountSource(project, folderURL: folderURL) { hasScenePackage = true }
-            else { hasScenePackage = false }
-            if !hasScenePackage, !existingMainFile(project: project, folderURL: folderURL, issues: &issues) {
-                issues.append(WallpaperCompatibilityIssue(
-                    severity: .error,
-                    code: .missingScenePackage,
-                    message: "Scene wallpaper has no scene.pkg, gifscene.pkg, or valid project file entry.",
-                    projectID: project.id,
-                    relativePath: project.fileName
-                ))
+            // Declared files still need path/normalization diagnostics. Only the actual package
+            // lookup below can decide whether the fallback scene.json or gifscene.json is usable.
+            if case .directory = sceneMountSource(project, folderURL: folderURL) {
+                existingMainFile(project: project, folderURL: folderURL, issues: &issues)
             }
         case .preset:
             if let dependency = project.dependency, !dependency.isEmpty {
@@ -903,17 +898,9 @@ public enum WallpaperCompatibilityAnalyzer {
         // 후보 순서를 `SceneDocument.parse` 의 `sceneCandidates` 와 **글자 그대로 같게** 둔다.
         // 둘이 갈리는 순간 위 ②가 그대로 재발한다.
         let sceneCandidates: [String] = [project.fileName, "scene.json", "gifscene.json"].compactMap { $0 }
-        guard let sceneData = sceneCandidates.compactMap({ package.data(for: $0) }).first,
+        guard let sceneData = sceneCandidates.lazy.compactMap({ package.data(for: $0) }).first,
               let scene = AssetJSON.dictionary(sceneData) else {
             let candidateList = sceneCandidates.joined(separator: ", ")
-            // 같은 프로젝트에 대해 `analyzeTypeAndFiles` 가 이미 같은 코드의 치명 이슈를 냈다면 중복
-            // 보고하지 않는다. 그쪽(:314)은 **선언된 메인 파일이 디스크에 있는가**를 보고, 여기는
-            // **그 파일이 패키지 조회로 잡히고 유효한 JSON 인가**를 본다 — 파일이 아예 없는 경우에만
-            // 두 판정이 겹친다(실측: 언팩 브랜치를 켜기 전에는 겹칠 일이 없어 안 드러났다).
-            // 겹칠 때 남길 것은 먼저 나온 쪽이다(더 구체적인 relativePath 를 들고 있다).
-            guard !issues.contains(where: { $0.projectID == project.id && $0.code == .missingScenePackage }) else {
-                return Array(features)
-            }
             // F236: 패키지 자체는 유효하게 파싱됐지만 scene.json/gifscene.json 이 없거나(또는 JSON으로
             // 해석 불가) 실려 있지 않은 경우 — 위 catch(패키지 파싱 자체 실패)와 대칭으로 이슈를 남긴다.
             // SceneDocument 를 구성할 방법이 없어 실제로는 렌더 불가할 개연성이 높은데, 종전엔 이슈

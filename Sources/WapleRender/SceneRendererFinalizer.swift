@@ -10,9 +10,16 @@ extension SceneRenderer {
         destination: MTLTexture,
         commandBuffer: MTLCommandBuffer,
         device: MTLDevice,
+        time: Float? = nil,
         allocateBloomTexture: ((Int, Int) -> MTLTexture?)? = nil
     ) -> Bool {
-        let fade = runtimeSceneDocument?.cameraFade == true ? cameraFadeAlpha : 0
+        var fade = runtimeSceneDocument?.cameraFade == true ? cameraFadeAlpha : 0
+        var tint = cameraFadeTint
+        if let time, let timeline = cameraPathTimeline, let doc = runtimeSceneDocument,
+           let state = timeline.state(at: time) {
+            fade = CameraMotion.fadeOverlayAlpha(cameraFade: doc.cameraFade, paths: timeline.paths, state: state) ?? 0
+            tint = SIMD3(doc.schemeColor.x, doc.schemeColor.y, doc.schemeColor.z)
+        }
         if colorGradingSettings.usesColor || colorGradingLUT != nil || fade > 0 {
             if postProcessIntermediate?.width != destination.width || postProcessIntermediate?.height != destination.height
                 || postProcessIntermediate?.pixelFormat != destination.pixelFormat {
@@ -29,7 +36,7 @@ extension SceneRenderer {
                     device: device, allocateBloomTexture: allocateBloomTexture) else { return false }
             return colorGradingPass.encode(source: intermediate, destination: destination, commandBuffer: commandBuffer,
                 settings: colorGradingSettings, lut: colorGradingLUT, hdr: sceneIsHDR,
-                fadeAlpha: fade, fadeTint: cameraFadeTint)
+                fadeAlpha: fade, fadeTint: tint)
         }
         return finalizeSceneBase(source: source, destination: destination, commandBuffer: commandBuffer,
             device: device, allocateBloomTexture: allocateBloomTexture)
@@ -131,7 +138,18 @@ extension SceneRenderer {
         }
 
         // Direct render into the readback target is the allocation-failure/raw path.
-        guard source !== destination else { return true }
+        // A script can enable bloom after the capture target has been chosen. Preserve the
+        // already drawn pixels only for that transition, leaving ordinary LDR captures pool-free.
+        if source === destination {
+            guard sceneWantsLDRBloom, ldrBloomPass != nil,
+                  let snapshot = pooledOffscreen(source.width, source.height, device, bgra: true),
+                  snapshot !== source, snapshot.pixelFormat == source.pixelFormat,
+                  let blit = commandBuffer.makeBlitCommandEncoder() else { return true }
+            blit.copy(from: source, to: snapshot)
+            blit.endEncoding()
+            return finalizeSceneBase(source: snapshot, destination: destination, commandBuffer: commandBuffer,
+                device: device, allocateBloomTexture: allocateBloomTexture)
+        }
 
         func rawCopy() -> Bool {
             guard source.width == destination.width,

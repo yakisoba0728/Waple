@@ -223,3 +223,31 @@ final class WallpaperCompatibilitySceneMountTests: XCTestCase {
         return Data(out)
     }
 }
+
+extension WallpaperCompatibilitySceneMountTests {
+    func testUnpackedFallbackIsValidWithMissingOrStaleFileDeclaration() throws {
+        let root = try makeTemp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (id, projectJSON, entry) in [
+            ("undeclared", #"{"type":"scene"}"#, "scene.json"),
+            ("stale", #"{"type":"scene","file":"deleted.json"}"#, "gifscene.json")
+        ] {
+            try writeFolder(root, id, project: projectJSON, files: [entry: Self.sceneBody])
+            let item = try project(in: root, id: id)
+            XCTAssertTrue(item.detectedFeatures.contains("sceneLayer"))
+            XCTAssertFalse(item.issues.contains { $0.code == .missingScenePackage }, "\(item.issues)")
+            let package = try XCTUnwrap(ScenePackage.fromDirectory(root.appendingPathComponent(id)))
+            let scene = try SceneDocument.parse(package: package, sceneFileName: id == "stale" ? "deleted.json" : nil)
+            XCTAssertEqual(scene.projectionWidth, 100)
+        }
+    }
+
+    func testImageProjectChecksFilesWithoutReportingAnUnknownType() throws {
+        let root = try makeTemp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFolder(root, "image", project: #"{"type":"image","file":"missing.png"}"#, files: [:])
+        let item = try project(in: root, id: "image")
+        XCTAssertFalse(item.issues.contains { $0.code == .unknownProjectType })
+        XCTAssertTrue(item.issues.contains { $0.code == .missingWallpaperFile })
+    }
+}

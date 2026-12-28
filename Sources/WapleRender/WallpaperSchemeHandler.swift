@@ -8,6 +8,81 @@ public final class WallpaperSchemeHandler: NSObject, @MainActor WKURLSchemeHandl
     nonisolated public static let host = "wallpaper"
 
     private let root: URL
+
+    /// Only explicitly authorized properties outside the project get an opaque route. Never
+    /// interpret a page-supplied absolute path as a file URL. A file grant has no sibling access.
+    private struct Resource {
+        let token = UUID().uuidString
+        let key: String
+        let root: URL
+        let directory: Bool
+        let grantID: String?
+    }
+    private static let resourcePrefix = "/.waple-resource/"
+    private var resources: [String: Resource] = [:]
+    private var resourcesByProperty: [String: Resource] = [:]
+    private let canonicalRoot: URL
+
+    func registerResource(_ file: URL, property: String, directory: Bool, grantID: String?) -> String? {
+        let canonical = file.resolvingSymlinksInPath().standardizedFileURL
+        if !WallpaperPathSecurity.contains(canonical, in: canonicalRoot) {
+            let resource = Resource(key: property, root: canonical, directory: directory, grantID: grantID)
+            resources[resource.token] = resource
+            resourcesByProperty[property] = resource
+        }
+        return assetURL(filePath: canonical.path, property: property)
+    }
+
+    /// This conversion also runs for deleted files in a fetchall delta. It does not stat the
+    /// volume on the main thread. Scope and availability are checked again at request time.
+    func assetURL(filePath: String, property: String) -> String? {
+        guard filePath.hasPrefix("/") else { return nil }
+        let path: String
+        if let resource = resourcesByProperty[property] {
+            let prefix = Self.resourcePrefix + resource.token + "/"
+            let base = resource.root.path
+            if resource.directory {
+                guard filePath == base || filePath.hasPrefix(base + "/") else { return nil }
+                path = prefix + filePath.dropFirst(base.count + 1)
+            } else {
+                guard filePath == base else { return nil }
+                path = prefix + resource.root.lastPathComponent
+            }
+        } else {
+            let base = canonicalRoot.path
+            guard filePath == base || filePath.hasPrefix(base + "/") else { return nil }
+            path = "/" + filePath.dropFirst(base.count + 1)
+        }
+        var url = URLComponents()
+        url.scheme = Self.scheme
+        url.host = Self.host
+        url.path = path
+        return url.string
+    }
+
+    func resolve(_ url: URL) -> URL? {
+        guard url.scheme == Self.scheme, url.host == Self.host else { return nil }
+        let path = url.path
+        guard path.hasPrefix(Self.resourcePrefix) else {
+            return Self.fileURL(forRequestPath: path, root: root)
+        }
+        let parts = path.dropFirst(Self.resourcePrefix.count).split(separator: "/", maxSplits: 1)
+        guard parts.count == 2, let resource = resources[String(parts[0])],
+              resource.root.resolvingSymlinksInPath().standardizedFileURL.path == resource.root.path else { return nil }
+        if let id = resource.grantID,
+           UserPropertyStore.resourceGrants(id: id)[resource.key] != resource.root.path { return nil }
+        if !resource.directory {
+            return String(parts[1]) == resource.root.lastPathComponent ? resource.root : nil
+        }
+        guard let relative = WallpaperPathSecurity.normalizedRelativePath(String(parts[1])),
+              !relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) else { return nil }
+        return WallpaperPathSecurity.containedFileURL(relative, root: resource.root)
+    }
+
+    func revokeResources() {
+        resources.removeAll()
+        resourcesByProperty.removeAll()
+    }
     /// WebKit 태스크는 Sendable 이 아니므로 MainActor 밖으로 보내지 않는다.
     /// 백그라운드 작업은 값 타입인 request 스냅샷만 받고, 응답 이벤트를
     /// MainActor 클로저로 되돌린다. stop 은 여기서 태스크와 I/O job을 같이 취소한다.
@@ -38,6 +113,7 @@ public final class WallpaperSchemeHandler: NSObject, @MainActor WKURLSchemeHandl
     /// 지정 이니셜라이저 — 전표를 직접 주입한다(테스트/상위 계층이 다른 경로에서 찾은 경우).
     public init(rootURL: URL, compatPatches: WebCompatPatch.PatchSet) {
         self.root = rootURL.standardizedFileURL
+        self.canonicalRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
         self.compatPatches = compatPatches
         self.compatFiles = compatPatches.referencedFiles
         super.init()
@@ -84,10 +160,7 @@ public final class WallpaperSchemeHandler: NSObject, @MainActor WKURLSchemeHandl
         activeTasks[id] = task
         let requestURL = task.request.url
         let rangeHeader = task.request.value(forHTTPHeaderField: "Range")
-        guard let url = requestURL,
-              url.scheme == WallpaperSchemeHandler.scheme,
-              url.host == WallpaperSchemeHandler.host,
-              let fileURL = WallpaperSchemeHandler.fileURL(forRequestPath: url.path, root: root) else {
+        guard let url = requestURL, let fileURL = resolve(url) else {
             // r3-O22: 이 파일 전체에 로그가 한 줄도 없었다. 웹 배경화면이 "그냥 빈 화면" 으로
             // 끝날 때 진단할 단서가 0 이라, **거부 사유가 갈리는 이 관문 하나**에만 경고를 남긴다
             // (경로 탈출 · 스킴/호스트 불일치 · 잘못된 URL). 파일별 404 는 정상 트래픽에도 흔해

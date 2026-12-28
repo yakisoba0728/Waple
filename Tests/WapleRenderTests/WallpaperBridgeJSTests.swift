@@ -49,7 +49,8 @@ final class WallpaperBridgeJSTests: XCTestCase {
         XCTAssertTrue(s.contains("audioUnlisten"))
         XCTAssertTrue(s.contains("lastMedia"))
         XCTAssertTrue(s.contains("serviceWorker"))
-        XCTAssertTrue(s.contains("register: function"))
+        XCTAssertTrue(s.contains("container.register=function"))
+        XCTAssertTrue(s.contains("new Worker(blob)"))
     }
 
     func testBridgeContainsLifecycleCallbackNames() {

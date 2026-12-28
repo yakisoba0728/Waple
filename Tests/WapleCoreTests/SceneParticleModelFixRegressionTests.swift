@@ -76,19 +76,22 @@ final class SceneParticleModelFixRegressionTests: XCTestCase {
                        "오퍼레이터 없이도 초기 각속도(2 rad/s) × dt(0.1) 만큼 회전해야 한다")
     }
 
-    // MARK: F432 — 원샷 자식의 startTime 게이트
+    // MARK: F432 — 원샷 자식의 사전 시뮬레이션과 지연
 
-    func testF432_OneShotChildWaitsForStartTime() {
+    func testF432_OneShotChildPreSimulatesWithoutLosingItsBurst() throws {
         let child = def0(initializers: [.lifetimeRandom(min: 10, max: 10)],
                          rate: 0, burst: 3, startTime: 0.05)
         let parent = def0(initializers: [.lifetimeRandom(min: 100, max: 100)], rate: 0, burst: 1,
                           children: [ChildLink(def: child, trigger: .spawnBurst, maxInstances: 4,
                                                probability: 1, origin: Vec3(x: 0, y: 0, z: 0))])
         var sim = ParticleSimulator(def: parent, seed: 42)
-        var maxChild = 0
-        for _ in 0..<6 { _ = sim.step(1.0 / 60); maxChild = max(maxChild, sim.childDisplay(0).count) }
-        XCTAssertEqual(maxChild, 3,
-                       "자식 startTime(0.05) 도달 스텝에서 버스트 3개가 발화돼야 한다(종전 첫 스텝 후 영구 정지)")
+        _ = sim.step(0)
+        XCTAssertEqual(sim.childDisplay(0).count, 3)
+        XCTAssertEqual(try XCTUnwrap(sim.childDisplay(0).first).age, 0.05, accuracy: 0.0001)
+        for _ in 0..<6 {
+            _ = sim.step(1.0 / 60)
+            XCTAssertEqual(sim.childDisplay(0).count, 3)
+        }
     }
 
     // MARK: F433 — raw RGBA 페이로드가 TEXV 헤더를 포함하지 않음

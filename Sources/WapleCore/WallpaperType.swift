@@ -33,7 +33,13 @@ public enum WallpaperType: Equatable, Sendable {   // 페이로드는 String 하
         }
     }
 
-    public var isSupportedInMVP: Bool { self == .video || self == .web || self == .scene || self == .preset }
+    /// Keep the existing serialized "image" identity and exhaustive switch surface.
+    public var isImage: Bool {
+        guard case .unknown(let raw) = self else { return false }
+        return raw.lowercased() == "image"
+    }
+
+    public var isSupportedInMVP: Bool { self == .video || self == .web || self == .scene || self == .preset || isImage }
 }
 
 /// 비디오 컨테이너 확장자 분류 — 단일 소스(F230). VideoRenderer(재생 판단)와
@@ -42,4 +48,9 @@ public enum WallpaperType: Equatable, Sendable {   // 페이로드는 String 하
 public enum VideoFormats {
     /// AVFoundation 이 변환 없이 바로 재생하는 컨테이너.
     public static let nativeExtensions: Set<String> = ["mp4", "m4v", "mov"]
+}
+
+/// Single-frame images decoded by ImageIO. Animated formats display their poster frame.
+public enum ImageFormats {
+    public static let supportedExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tiff", "tif", "bmp", "webp", "gif"]
 }

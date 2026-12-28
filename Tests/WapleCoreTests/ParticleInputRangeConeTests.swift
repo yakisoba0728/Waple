@@ -126,11 +126,11 @@ final class ParticleInputRangeConeTests: XCTestCase {
         XCTAssertEqual(def.emitterCone[1], 0, "cone 은 sphererandom 바인더에만 있다")
     }
 
-    /// `cone` 이 있어도 시뮬 결과는 종전과 **완전히 같아야 한다**(미배선 — [미해결] 샘플링 규약).
-    func testConeDoesNotChangeSimulation() {
+    /// `cone`은 방향을 바꾸며 방출 빈도와 입자 수는 유지한다.
+    func testConeDoesNotChangeEmissionCounts() {
         let a = Self.liveCounts(ParticleSystemDef.parse(Self.emitterJSON(cone: nil), material: nil))
         let b = Self.liveCounts(ParticleSystemDef.parse(Self.emitterJSON(cone: 0.4), material: nil))
-        XCTAssertEqual(a, b, "cone 은 아직 시뮬에 배선되지 않았다 — 결과가 갈리면 안 된다")
+        XCTAssertEqual(a, b, "cone으로 방출 수가 달라지면 안 된다")
     }
 
     // MARK: - 픽스처

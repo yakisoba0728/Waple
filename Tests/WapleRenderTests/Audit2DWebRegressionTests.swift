@@ -249,7 +249,7 @@ final class Audit2DWebRegressionTests: XCTestCase {
         XCTAssertEqual(renderer.directoryWalksInFlightForTesting, 0)
         let json = try XCTUnwrap(try evaluate("JSON.stringify(window.files)", in: web) as? String)
         let files = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String])
-        XCTAssertEqual(files, [secondFile.resolvingSymlinksInPath().path])
+        XCTAssertEqual(files.map { renderer.resolvedBridgePath($0) }, [secondFile.resolvingSymlinksInPath().path])
     }
 
     func testFetchAllSharesOneDirectoryWalkAcrossPropertyNames() throws {
@@ -325,7 +325,7 @@ final class Audit2DWebRegressionTests: XCTestCase {
         try waitForJavaScript("window.files && window.files.length === 1", in: web)
         let json = try XCTUnwrap(try evaluate("JSON.stringify(window.files)", in: web) as? String)
         let files = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String])
-        XCTAssertEqual(files, [currentFile.resolvingSymlinksInPath().path])
+        XCTAssertEqual(files.map { renderer.resolvedBridgePath($0) }, [currentFile.resolvingSymlinksInPath().path])
         release.signal()
         let deadline = Date(timeIntervalSinceNow: 3)
         while renderer.directoryWalksInFlightForTesting != 0, Date() < deadline {

@@ -9,6 +9,15 @@ public class CGImageSource {
 /// 실제: `public func CGImageSourceCreateWithData(_ data: CFData, _ options: CFDictionary?) -> CGImageSource?`
 public func CGImageSourceCreateWithData(_ data: CFData, _ options: CFDictionary?) -> CGImageSource? { nil }
 /// 실제: `public func CGImageSourceCreateWithURL(_ url: CFURL, _ options: CFDictionary?) -> CGImageSource?`
+public typealias CFURL = NSURL
+public func CGImageSourceCreateWithURL(_ url: CFURL, _ options: CFDictionary?) -> CGImageSource? { nil }
+public func CGImageSourceCreateThumbnailAtIndex(_ source: CGImageSource, _ index: Int,
+                                                _ options: CFDictionary?) -> CGImage? { nil }
+public let kCGImageSourceCreateThumbnailFromImageAlways: CFString = "CreateThumbnailFromImageAlways" as NSString
+public let kCGImageSourceCreateThumbnailWithTransform: CFString = "CreateThumbnailWithTransform" as NSString
+public let kCGImageSourceShouldCacheImmediately: CFString = "ShouldCacheImmediately" as NSString
+public let kCGImageSourceThumbnailMaxPixelSize: CFString = "ThumbnailMaxPixelSize" as NSString
+
 public func CGImageSourceCreateImageAtIndex(_ isrc: CGImageSource, _ index: Int,
                                             _ options: CFDictionary?) -> CGImage? { nil }
 /// 실제: `public func CGImageSourceCopyPropertiesAtIndex(_ isrc: CGImageSource, _ index: Int,

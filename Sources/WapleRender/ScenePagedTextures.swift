@@ -33,6 +33,16 @@ extension SceneRenderer {
             framePages[page] = loaded
             return loaded
         }
+        // A rope is one connected strip. Page splitting at a particle would tear it apart.
+        if case .rope = system.def.renderer, let first = snapshot.first {
+            let pair = Self.framePair(for: first, system: system)
+            let page = system.frames[min(system.frames.count - 1, max(0, pair.current))].imageId
+            guard let image = texture(for: page) else { return nil }
+            var selected = system
+            selected.texture = image
+            selected.nextTexture = image
+            return [ParticlePageBatch(system: selected, particles: snapshot, current: page, next: page)]
+        }
         for particle in snapshot {
             let pair = Self.framePair(for: particle, system: system)
             let current = system.frames[max(0, min(system.frames.count - 1, pair.current))].imageId
